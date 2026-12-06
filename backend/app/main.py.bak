@@ -1,0 +1,571 @@
+import os
+from uuid import UUID
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+from psycopg import connect
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+from psycopg.errors import UniqueViolation
+
+
+app = FastAPI(
+    title="HOOSHYAR API",
+    version="2.0.0",
+    description="Multi-Project Grounded Theory Research Platform"
+)
+
+
+# -------------------------
+# Database connection
+# -------------------------
+
+def get_db():
+    return connect(
+        host=os.getenv("DB_HOST", "postgres"),
+        dbname=os.getenv("DB_NAME", "hooshyar_app"),
+        user=os.getenv("DB_USER", "hooshyar_app"),
+        password=os.environ["DB_PASSWORD"],
+        row_factory=dict_row
+    )
+
+
+# -------------------------
+# Request models
+# -------------------------
+
+class ProjectCreate(BaseModel):
+    project_code: str
+    name: str
+    description: str | None = None
+
+
+class VersionCreate(BaseModel):
+    input_version_ids: list[UUID] = Field(default_factory=list)
+    output_data: dict[str, Any] = Field(default_factory=dict)
+    created_by: str = "researcher"
+
+
+class ApprovalPayload(BaseModel):
+    researcher: str = "researcher"
+    comment: str | None = None
+
+
+# -------------------------
+# Shared helpers
+# -------------------------
+
+def require_project(conn, project_id: UUID, active=False):
+    project = conn.execute(
+        "SELECT * FROM research_projects WHERE id = %s",
+        (project_id,)
+    ).fetchone()
+
+    if not project:
+        raise HTTPException(404, "Research project not found")
+
+    if active and project["status"] != "active":
+        raise HTTPException(409, "This project is archived")
+
+    return project
+
+
+def validate_stage(stage_number: int):
+    if stage_number not in range(1, 6):
+        raise HTTPException(400, "Invalid stage number")
+
+
+def write_audit(conn, project_id, entity_type, entity_id,
+                action, actor, details=None):
+    conn.execute(
+        """
+        INSERT INTO research_audit_log
+        (project_id, entity_type, entity_id, action, actor, details)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        """,
+        (
+            project_id,
+            entity_type,
+            str(entity_id),
+            action,
+            actor,
+            Jsonb(details or {})
+        )
+    )
+
+
+# -------------------------
+# Health
+# -------------------------
+
+@app.get("/health")
+def health():
+    try:
+        with get_db() as conn:
+            conn.execute("SELECT 1")
+
+        return {
+            "status": "ok",
+            "database": "connected"
+        }
+
+    except Exception:
+        raise HTTPException(503, "Database unavailable")
+
+
+# -------------------------
+# Projects
+# -------------------------
+
+@app.get("/projects")
+def get_projects():
+    with get_db() as conn:
+        return conn.execute(
+            """
+            SELECT id, project_code, name, description,
+                   status, created_at, updated_at
+            FROM research_projects
+            ORDER BY created_at DESC
+            """
+        ).fetchall()
+
+
+@app.post("/projects", status_code=201)
+def create_project(payload: ProjectCreate):
+    try:
+        with get_db() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO research_projects
+                (project_code, name, description)
+                VALUES (%s, %s, %s)
+                RETURNING *
+                """,
+                (
+                    payload.project_code,
+                    payload.name,
+                    payload.description
+                )
+            ).fetchone()
+
+            write_audit(
+                conn,
+                row["id"],
+                "research_project",
+                row["id"],
+                "created",
+                "researcher"
+            )
+
+            return row
+
+    except UniqueViolation:
+        raise HTTPException(
+            409,
+            "This project code already exists"
+        )
+
+
+@app.get("/projects/{project_id}")
+def get_project(project_id: UUID):
+    with get_db() as conn:
+        return require_project(conn, project_id)
+
+
+# -------------------------
+# Research stages
+# -------------------------
+
+@app.get("/stages")
+def get_stages():
+    with get_db() as conn:
+        return conn.execute(
+            """
+            SELECT stage_number, stage_name, description
+            FROM research_stages
+            ORDER BY stage_number
+            """
+        ).fetchall()
+
+
+# -------------------------
+# Project interviews
+# -------------------------
+
+@app.get("/projects/{project_id}/interviews")
+def get_interviews(project_id: UUID):
+    with get_db() as conn:
+        require_project(conn, project_id)
+
+        return conn.execute(
+            """
+            SELECT *
+            FROM interviews
+            WHERE project_id = %s
+            ORDER BY interview_code
+            """,
+            (project_id,)
+        ).fetchall()
+
+
+# -------------------------
+# Project stage versions
+# -------------------------
+
+@app.get("/projects/{project_id}/stages/{stage_number}/versions")
+def get_versions(project_id: UUID, stage_number: int):
+    validate_stage(stage_number)
+
+    with get_db() as conn:
+        require_project(conn, project_id)
+
+        return conn.execute(
+            """
+            SELECT *
+            FROM stage_versions
+            WHERE project_id = %s
+              AND stage_number = %s
+            ORDER BY version_number DESC
+            """,
+            (project_id, stage_number)
+        ).fetchall()
+
+
+@app.post(
+    "/projects/{project_id}/stages/{stage_number}/versions",
+    status_code=201
+)
+def create_version(
+    project_id: UUID,
+    stage_number: int,
+    payload: VersionCreate
+):
+    validate_stage(stage_number)
+
+    if len(payload.input_version_ids) != len(set(payload.input_version_ids)):
+        raise HTTPException(400, "Duplicate input version IDs")
+
+    with get_db() as conn:
+        require_project(conn, project_id, active=True)
+
+        # Every input must be approved and belong to this project.
+        for input_id in payload.input_version_ids:
+            found = conn.execute(
+                """
+                SELECT id
+                FROM stage_versions
+                WHERE id = %s
+                  AND project_id = %s
+                  AND status = 'approved'
+                """,
+                (input_id, project_id)
+            ).fetchone()
+
+            if not found:
+                raise HTTPException(
+                    409,
+                    f"Input version {input_id} is not approved "
+                    "or does not belong to this project"
+                )
+
+        # Every stage after stage 1 needs the latest approved
+        # version of the immediately preceding stage.
+        if stage_number > 1:
+            previous = conn.execute(
+                """
+                SELECT id
+                FROM stage_versions
+                WHERE project_id = %s
+                  AND stage_number = %s
+                  AND status = 'approved'
+                ORDER BY version_number DESC
+                LIMIT 1
+                """,
+                (project_id, stage_number - 1)
+            ).fetchone()
+
+            if not previous:
+                raise HTTPException(
+                    409,
+                    f"Stage {stage_number - 1} needs an approved "
+                    "version in this project first"
+                )
+
+            if previous["id"] not in payload.input_version_ids:
+                raise HTTPException(
+                    409,
+                    "The latest approved previous-stage version "
+                    "must be included"
+                )
+
+        next_version = conn.execute(
+            """
+            SELECT COALESCE(MAX(version_number), 0) + 1
+                   AS next_version
+            FROM stage_versions
+            WHERE project_id = %s
+              AND stage_number = %s
+            """,
+            (project_id, stage_number)
+        ).fetchone()["next_version"]
+
+        row = conn.execute(
+            """
+            INSERT INTO stage_versions
+            (project_id, stage_number, version_number,
+             output_data, status, created_by)
+            VALUES (%s, %s, %s, %s, 'draft', %s)
+            RETURNING *
+            """,
+            (
+                project_id,
+                stage_number,
+                next_version,
+                Jsonb(payload.output_data),
+                payload.created_by
+            )
+        ).fetchone()
+
+        for input_id in payload.input_version_ids:
+            conn.execute(
+                """
+                INSERT INTO stage_version_inputs
+                (stage_version_id, input_version_id, project_id)
+                VALUES (%s, %s, %s)
+                """,
+                (row["id"], input_id, project_id)
+            )
+
+        write_audit(
+            conn,
+            project_id,
+            "stage_version",
+            row["id"],
+            "created",
+            payload.created_by,
+            {"stage_number": stage_number}
+        )
+
+        return row
+
+
+# -------------------------
+# Researcher approval
+# -------------------------
+
+@app.post("/projects/{project_id}/versions/{version_id}/approve")
+def approve_version(
+    project_id: UUID,
+    version_id: UUID,
+    payload: ApprovalPayload
+):
+    with get_db() as conn:
+        require_project(conn, project_id, active=True)
+
+        row = conn.execute(
+            """
+            SELECT *
+            FROM stage_versions
+            WHERE id = %s AND project_id = %s
+            FOR UPDATE
+            """,
+            (version_id, project_id)
+        ).fetchone()
+
+        if not row:
+            raise HTTPException(404, "Version not found in this project")
+
+        if row["status"] not in ("draft", "under_review"):
+            raise HTTPException(
+                409,
+                "Only draft or under-review versions can be approved"
+            )
+
+        if row["stage_number"] > 1:
+            previous = conn.execute(
+                """
+                SELECT id
+                FROM stage_versions
+                WHERE project_id = %s
+                  AND stage_number = %s
+                  AND status = 'approved'
+                ORDER BY version_number DESC
+                LIMIT 1
+                """,
+                (project_id, row["stage_number"] - 1)
+            ).fetchone()
+
+            if not previous:
+                raise HTTPException(
+                    409,
+                    "The previous stage has no approved version"
+                )
+
+            linked = conn.execute(
+                """
+                SELECT 1
+                FROM stage_version_inputs
+                WHERE stage_version_id = %s
+                  AND input_version_id = %s
+                  AND project_id = %s
+                """,
+                (version_id, previous["id"], project_id)
+            ).fetchone()
+
+            if not linked:
+                raise HTTPException(
+                    409,
+                    "Required approved input version is missing"
+                )
+
+        conn.execute(
+            """
+            UPDATE stage_versions
+            SET status = 'approved',
+                approved_by = %s,
+                approved_at = NOW()
+            WHERE id = %s AND project_id = %s
+            """,
+            (payload.researcher, version_id, project_id)
+        )
+
+        conn.execute(
+            """
+            INSERT INTO stage_approvals
+            (stage_version_id, decision, researcher, comment)
+            VALUES (%s, 'approved', %s, %s)
+            """,
+            (version_id, payload.researcher, payload.comment)
+        )
+
+        write_audit(
+            conn,
+            project_id,
+            "stage_version",
+            version_id,
+            "approved",
+            payload.researcher,
+            {"comment": payload.comment}
+        )
+
+        return {
+            "status": "approved",
+            "project_id": project_id,
+            "version_id": version_id
+        }
+
+
+# -------------------------
+# Interview analysis input
+# -------------------------
+
+@app.get("/projects/{project_id}/interviews/{interview_id}/analysis-input")
+def get_interview_analysis_input(
+    project_id: UUID,
+    interview_id: UUID
+):
+    with get_db() as conn:
+        require_project(conn, project_id)
+
+        interview = conn.execute(
+            """
+            SELECT id, interview_code, title, metadata, created_at
+            FROM interviews
+            WHERE id = %s AND project_id = %s
+            """,
+            (interview_id, project_id)
+        ).fetchone()
+
+        if not interview:
+            raise HTTPException(
+                404,
+                "Interview not found in this project"
+            )
+
+        passages = conn.execute(
+            """
+            SELECT id, source_key, passage_text,
+                   sequence_no, metadata
+            FROM source_passages
+            WHERE project_id = %s
+              AND interview_id = %s
+            ORDER BY sequence_no
+            """,
+            (project_id, interview_id)
+        ).fetchall()
+
+        concepts = conn.execute(
+            """
+            SELECT
+                c.id,
+                c.source_key,
+                c.concept_text,
+                c.sequence_no,
+
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'id', ic.id,
+                                'code_text', ic.code_text,
+                                'description', ic.description
+                            )
+                            ORDER BY ic.code_text
+                        )
+                        FROM concept_code_links ccl
+                        JOIN initial_codes ic
+                          ON ic.id = ccl.code_id
+                         AND ic.project_id = ccl.project_id
+                        WHERE ccl.concept_id = c.id
+                          AND ccl.project_id = c.project_id
+                    ),
+                    '[]'::jsonb
+                ) AS codes,
+
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'passage_id', sp.id,
+                                'passage_source_key', sp.source_key,
+                                'passage_sequence_no', sp.sequence_no,
+                                'passage_text', sp.passage_text,
+                                'evidence_text', cel.evidence_text
+                            )
+                            ORDER BY sp.sequence_no
+                        )
+                        FROM concept_evidence_links cel
+                        JOIN source_passages sp
+                          ON sp.id = cel.passage_id
+                         AND sp.project_id = cel.project_id
+                        WHERE cel.concept_id = c.id
+                          AND cel.project_id = c.project_id
+                    ),
+                    '[]'::jsonb
+                ) AS evidence
+
+            FROM meaningful_concepts c
+            WHERE c.project_id = %s
+              AND c.interview_id = %s
+            ORDER BY c.sequence_no, c.source_key
+            """,
+            (project_id, interview_id)
+        ).fetchall()
+
+        return {
+            "project_id": project_id,
+            "interview": interview,
+            "summary": {
+                "passages_count": len(passages),
+                "concepts_count": len(concepts),
+                "concepts_without_codes": sum(
+                    1 for c in concepts if not c["codes"]
+                ),
+                "concepts_without_evidence": sum(
+                    1 for c in concepts if not c["evidence"]
+                )
+            },
+            "passages": passages,
+            "concepts": concepts
+        }

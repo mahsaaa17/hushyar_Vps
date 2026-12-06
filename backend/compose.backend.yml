@@ -1,0 +1,42 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+
+    container_name: hooshyar-backend
+    restart: unless-stopped
+
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: hooshyar_app
+      DB_USER: hooshyar_app
+      DB_PASSWORD: ${HOOSHYAR_APP_DB_PASSWORD}
+
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      GEMINI_MODEL: ${GEMINI_MODEL}
+
+      GROQ_API_KEY: ${GROQ_API_KEY}
+      GROQ_MODEL: ${GROQ_MODEL}
+      AI_ENCRYPTION_KEY: ${AI_ENCRYPTION_KEY}
+
+      HTTP_PROXY: http://172.18.0.1:10809
+      HTTPS_PROXY: http://172.18.0.1:10809
+      http_proxy: http://172.18.0.1:10809
+      https_proxy: http://172.18.0.1:10809
+
+      NO_PROXY: localhost,127.0.0.1,postgres,hooshyar-postgres
+      no_proxy: localhost,127.0.0.1,postgres,hooshyar-postgres
+
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    ports:
+      - "127.0.0.1:8000:8000"
+
+    depends_on:
+      - postgres
+
+    networks:
+      - hooshyar_network

@@ -1,0 +1,21 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: hooshyar-backend
+    restart: unless-stopped
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: hooshyar_app
+      DB_USER: hooshyar_app
+      DB_PASSWORD: ${HOOSHYAR_APP_DB_PASSWORD}
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      GEMINI_MODEL: ${GEMINI_MODEL}
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      - postgres
+    networks:
+      - hooshyar_network
