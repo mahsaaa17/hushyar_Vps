@@ -9,9 +9,12 @@ from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
-from .ai_service import chat
+from .ai_service import ProviderError, chat
 from .schemas import (
+    canonical_paradigm_category,
+    original_paradigm_category,
     validate_stage1_batch,
+    validate_stage1_audit_batch,
     validate_stage2_batch,
     validate_phase4_batch,
     validate_phase5_batch,
@@ -20,7 +23,7 @@ from .schemas import (
 
 logger = logging.getLogger("hooshyar.job_engine")
 
-PROMPT_VERSION = "stage1-1.2"
+PROMPT_VERSION = "stage1-2.0"
 
 
 SYSTEM_PROMPT = """
@@ -119,19 +122,61 @@ confidence بالا را صرفاً به دلیل روان بودن پاسخ ت�
 """
 
 
-def build_messages(concepts):
+def build_messages(concepts, original_interview=None):
     user_data = {
-        "task": "ارزیابی مفاهیم اولیه",
+        "task": "ممیزی مستقل صورت‌بندی مفهوم و طبقه‌بندی پارادایمی",
+        "original_interview": original_interview or [],
         "concepts": concepts
     }
 
     return [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": STAGE1_AUDIT_SYSTEM_PROMPT},
         {
             "role": "user",
             "content": json.dumps(user_data, ensure_ascii=False, default=str)
         }
     ]
+
+
+STAGE1_AUDIT_SYSTEM_PROMPT = """
+تو دستیار ممیزی علمی مفاهیم در پژوهش نظریه داده‌بنیاد اشتراوس و کوربین هستی.
+برای هر concept_id ورودی دقیقاً یک ارزیابی مستقل تولید کن؛ مفهوم جدید نساز و
+هیچ مفهومی را حذف، ادغام، تفکیک یا از نو استخراج نکن.
+
+دو ارزیابی مستقل الزامی است:
+1) formulation.outcome: approved_unchanged، needs_revision یا
+researcher_review_required. فقط دقت،
+وفاداری، وضوح و ایجاز عبارت مفهوم را بررسی کن. در صورت نیاز فقط یک عبارت
+پیشنهادی دقیق بنویس.
+2) paradigm.outcome: approved_unchanged، needs_revision یا
+researcher_review_required. نقش مفهوم را در روایت بررسی کن، نه صرفاً واژگانش.
+مقوله‌های مجاز برای proposed_category عبارت‌اند از causal_conditions،
+context، intervening_conditions، action_interaction و consequences.
+کدهای موجود را فقط ممیزی و اصلاح دسته‌بندی کن؛ کد یا مفهوم جدیدی تولید نکن
+و پیشنهاد کد فقط به‌عنوان جایگزینی برای کد/دسته‌بندی موجود با یک مقدار مجاز باشد.
+برای شواهد ناکافی حدس نزن و researcher_review_required برگردان.
+هیچ مقوله مرکزی، رابطه یا مدل نظری تعیین نکن.
+
+برای شواهد کافی، یک نقل‌قول کوتاه و عیناً موجود در passage_text و همان
+passage_id را با حداکثر ۲۴۰ نویسه برگردان. دسته پیشنهادی را فقط وقتی
+outcome برابر needs_revision است پر کن؛ برای approved_unchanged آن را null
+قرار بده. در نبود منبع/شاهد کافی، passage_id و evidence_quote
+را null، evidence_assessment را insufficient یا source_not_found، و outcome
+هر دو ارزیابی را researcher_review_required قرار بده.
+از متن کامل مصاحبه فقط برای فهم زمینه و نقش مفاهیم استفاده کن؛ نقل‌قول باید
+از passage پیوندخورده به همان مفهوم باشد. از مصاحبه دیگر استفاده نکن.
+همه شناسه‌ها باید عیناً از ورودی باشند.
+
+خروجی فقط JSON معتبر با شکل زیر باشد:
+{"assessments":[{"concept_id":"UUID","assessment":{
+ "formulation":{"outcome":"approved_unchanged|needs_revision|researcher_review_required",
+   "proposed_text":null,"reasoning":"..."},
+ "paradigm":{"outcome":"approved_unchanged|needs_revision|researcher_review_required",
+   "proposed_category":null,"reasoning":"..."},
+ "evidence_passage_id":"UUID or null","evidence_quote":"exact quote or null",
+ "evidence_assessment":"sufficient|insufficient|source_not_found",
+ "evidence_reasoning":"..."}}]}
+"""
 
 
 def load_batch_concepts(conn, project_id, interview_id, concept_ids):
@@ -142,6 +187,18 @@ def load_batch_concepts(conn, project_id, interview_id, concept_ids):
             c.source_key,
             c.concept_text,
             c.sequence_no,
+            COALESCE((
+                SELECT jsonb_agg(
+                    jsonb_build_object('id', ic.id, 'category', ic.code_text)
+                    ORDER BY ic.code_text
+                )
+                FROM concept_code_links ccl
+                JOIN initial_codes ic
+                  ON ic.id = ccl.code_id
+                 AND ic.project_id = ccl.project_id
+                WHERE ccl.concept_id = c.id
+                  AND ccl.project_id = c.project_id
+            ), '[]'::jsonb) AS original_paradigm_categories,
 
             COALESCE((
                 SELECT jsonb_agg(
@@ -175,7 +232,30 @@ def load_batch_concepts(conn, project_id, interview_id, concept_ids):
                  AND sp.project_id = cel.project_id
                 WHERE cel.concept_id = c.id
                   AND cel.project_id = c.project_id
-            ), '[]'::jsonb) AS evidence
+            ), '[]'::jsonb) AS evidence,
+            COALESCE((
+                SELECT jsonb_agg(
+                    jsonb_build_object(
+                        'passage_id', context_passage.id,
+                        'source_key', context_passage.source_key,
+                        'passage_text', context_passage.passage_text
+                    )
+                    ORDER BY context_passage.sequence_no
+                )
+                FROM source_passages context_passage
+                WHERE context_passage.project_id = c.project_id
+                  AND context_passage.interview_id = c.interview_id
+                  AND EXISTS (
+                      SELECT 1
+                      FROM concept_evidence_links linked_evidence
+                      JOIN source_passages linked_passage
+                        ON linked_passage.id = linked_evidence.passage_id
+                       AND linked_passage.project_id = linked_evidence.project_id
+                      WHERE linked_evidence.project_id = c.project_id
+                        AND linked_evidence.concept_id = c.id
+                        AND ABS(context_passage.sequence_no - linked_passage.sequence_no) <= 1
+                  )
+            ), '[]'::jsonb) AS surrounding_context
 
         FROM meaningful_concepts c
         WHERE c.project_id = %s
@@ -198,13 +278,37 @@ def load_stage2_concepts(conn, project_id, interview_id, stage_version_id):
         SELECT
             c.id,
             c.source_key,
-            COALESCE(cr.approved_concept_text, c.concept_text) AS concept_text,
+            c.concept_text AS original_concept_text,
+            cr.approved_concept_text AS concept_text,
+            cr.approved_paradigm_category AS paradigm_category,
+            cr.original_paradigm_categories,
+            cr.stage_version_id AS stage1_version_id,
+            c.interview_id,
+            cr.evidence_passage_id AS reviewed_evidence_passage_id,
             c.sequence_no,
+            COALESCE((
+                SELECT jsonb_agg(
+                    jsonb_build_object(
+                        'id', ic.id,
+                        'code_text', ic.code_text,
+                        'description', ic.description,
+                        'concept_id', ccl.concept_id
+                    )
+                    ORDER BY ic.code_text, ic.id
+                )
+                FROM concept_code_links ccl
+                JOIN initial_codes ic
+                  ON ic.id=ccl.code_id
+                 AND ic.project_id=ccl.project_id
+                WHERE ccl.project_id=c.project_id
+                  AND ccl.concept_id=c.id
+            ), '[]'::jsonb) AS codes,
             COALESCE((
                 SELECT jsonb_agg(
                     jsonb_build_object(
                         'passage_id', sp.id,
                         'passage_source_key', sp.source_key,
+                        'passage_sequence_no', sp.sequence_no,
                         'passage_text', sp.passage_text,
                         'evidence_text', cel.evidence_text
                     )
@@ -224,10 +328,47 @@ def load_stage2_concepts(conn, project_id, interview_id, stage_version_id):
          AND cr.stage_version_id=%s
         WHERE c.project_id=%s
           AND c.interview_id=%s
-          AND cr.researcher_decision IN (
-              'accepted_original',
-              'accepted_ai_suggestion',
-              'modified'
+          AND cr.formulation_decision IN (
+              'approved_original', 'accepted_suggestion',
+              'modified', 'rejected_suggestion'
+          )
+          AND cr.paradigm_decision IN (
+              'approved_original', 'accepted_suggestion',
+              'modified', 'rejected_suggestion'
+          )
+          AND cr.approved_concept_text IS NOT NULL
+          AND cr.approved_paradigm_category IS NOT NULL
+          AND cr.ai_formulation_status IS NOT NULL
+          AND NULLIF(BTRIM(cr.ai_formulation_reasoning), '') IS NOT NULL
+          AND (
+              (cr.ai_formulation_status='needs_revision'
+               AND NULLIF(BTRIM(cr.ai_formulation_suggestion), '') IS NOT NULL)
+              OR (cr.ai_formulation_status IN (
+                  'approved_unchanged', 'researcher_review_required'
+              ) AND cr.ai_formulation_suggestion IS NULL)
+          )
+          AND cr.ai_paradigm_status IS NOT NULL
+          AND NULLIF(BTRIM(cr.ai_paradigm_reasoning), '') IS NOT NULL
+          AND (
+              (cr.ai_paradigm_status='needs_revision'
+               AND NULLIF(BTRIM(cr.ai_paradigm_suggestion), '') IS NOT NULL)
+              OR (cr.ai_paradigm_status IN (
+                  'approved_unchanged', 'researcher_review_required'
+              ) AND cr.ai_paradigm_suggestion IS NULL)
+          )
+          AND cr.evidence_assessment='sufficient'
+          AND cr.evidence_passage_id IS NOT NULL
+          AND NULLIF(BTRIM(cr.evidence_quote), '') IS NOT NULL
+          AND EXISTS (
+              SELECT 1
+              FROM concept_evidence_links cel
+              JOIN source_passages sp
+                ON sp.id=cel.passage_id
+               AND sp.project_id=cel.project_id
+              WHERE cel.project_id=cr.project_id
+                AND cel.concept_id=cr.concept_id
+                AND cel.passage_id=cr.evidence_passage_id
+                AND POSITION(cr.evidence_quote IN sp.passage_text) > 0
           )
         ORDER BY c.sequence_no, c.id
         """,
@@ -399,18 +540,71 @@ def heartbeat_batch(db_factory, batch_id, worker_owner_id, stop_event):
 
 
 STAGE2_SYSTEM_PROMPT = """
-You are a grounded theory axial coding assistant.
-Use only approved Stage 1 concepts and their exact linked source passages.
-Never invent evidence, quotations, concepts, or relationships.
-For all five categories use:
-- causal_conditions
-- context
-- intervening_conditions
-- action_interaction
-- consequences
-Propose a central phenomenon directly grounded in the supplied concepts.
-All output is a proposal requiring researcher approval.
-Return only valid JSON.
+You are an academic qualitative researcher using Strauss and Corbin grounded theory.
+Analyze one complete interview using the supplied transcript and only researcher-approved
+Stage 1 concepts and researcher-confirmed source codes. Preserve their original IDs.
+
+Develop an open, evidence-grounded hierarchy of categories, subcategories, properties,
+and dimensions. Do not force categories into the five paradigm roles. Independently
+propose a paradigm role for each category using only:
+causal_conditions, context, intervening_conditions, action_interaction, consequences.
+Use a null category_type and an uncertain paradigm_ai_status when the evidence does not
+support a role. Propose a central phenomenon separately.
+
+Every item and the central phenomenon must cite concept IDs and exact verbatim quotes
+from the corresponding linked passage. Never invent or paraphrase quotations. Include
+every approved concept and confirmed code in an item, or put it in unassigned_inputs
+with a specific evidence-based reason. Unassigned inputs may include a concept with no
+codes, or a confirmed code linked to that concept.
+
+Return JSON with this shape:
+{
+  "central_phenomenon": "string",
+  "central_phenomenon_source_concept_ids": ["uuid"],
+  "central_phenomenon_source_code_ids": ["uuid"],
+  "central_phenomenon_source_code_links": [
+    {"concept_id": "uuid", "code_id": "uuid"}
+  ],
+  "central_phenomenon_evidence_links": [
+    {"concept_id": "uuid", "passage_id": "uuid", "code_id": "uuid or null",
+     "evidence_quote": "exact quotation"}
+  ],
+  "ai_status": "acceptable | needs_revision | uncertain",
+  "ai_assessment": {},
+  "items": [{
+    "item_key": "unique key",
+    "parent_key": "parent item_key or null",
+    "item_type": "category | subcategory | property | dimension",
+    "name": "proposed name",
+    "description": "explanation or null",
+    "abstraction_level": 0,
+    "category_type": "paradigm role or null",
+    "paradigm_ai_status": "acceptable | needs_revision | uncertain or null for non-category items",
+    "paradigm_ai_assessment": {"reasoning": "evidence-grounded rationale"},
+    "source_concept_ids": ["uuid"],
+    "source_code_ids": ["uuid"],
+    "source_code_links": [{"concept_id": "uuid", "code_id": "uuid"}],
+    "evidence_links": [
+      {"concept_id": "uuid", "passage_id": "uuid", "code_id": "uuid or null",
+       "evidence_quote": "exact quotation"}
+    ],
+    "ai_status": "acceptable | needs_revision | uncertain",
+    "ai_assessment": {}
+  }],
+  "unassigned_inputs": [{
+    "concept_id": "uuid",
+    "source_code_ids": ["uuid"],
+    "reason": "specific reason",
+    "evidence_links": [
+      {"concept_id": "uuid", "passage_id": "uuid", "code_id": "uuid or null",
+       "evidence_quote": "exact quotation"}
+    ],
+    "ai_status": "acceptable | needs_revision | uncertain"
+  }]
+}
+
+All output is a proposal requiring independent researcher decisions for item wording
+and paradigm classification. Return only valid JSON, with no prose or markdown.
 """
 
 
@@ -445,37 +639,50 @@ def process_stage2_batch(db_factory, batch, api_key):
             heartbeat_thread.start()
 
         with db_factory() as conn:
-            stage1_version = conn.execute(
+            snapshot_row = conn.execute(
                 """
-                SELECT id
-                FROM stage_versions
-                WHERE project_id=%s
-                  AND stage_number=1
-                  AND scope_key=%s
-                  AND status='approved'
-                ORDER BY version_number DESC
-                LIMIT 1
+                SELECT input_snapshot, stage1_version_id, interview_id,
+                       source_concept_ids, source_code_ids
+                FROM stage2_analysis_input_snapshots
+                WHERE analysis_job_id=%s
                 """,
-                (
-                    project_id,
-                    f"interview:{interview_id}",
-                ),
+                (batch["job_id"],),
             ).fetchone()
-            if not stage1_version:
+            if not snapshot_row:
                 raise ValueError(
-                    "Stage 1 must be approved for the Stage 2 interview"
+                    "Stage 2 analysis input snapshot is missing"
                 )
-            stage1_version_id = stage1_version["id"]
-
-        with db_factory() as conn:
-            concepts = load_stage2_concepts(
-                conn,
-                project_id,
-                interview_id,
-                stage1_version_id,
-            )
-
+            input_snapshot = snapshot_row["input_snapshot"]
+        concepts = input_snapshot["concepts"]
         approved_ids = [UUID(str(row["id"])) for row in concepts]
+        code_concept_ids = {}
+        for concept in concepts:
+            for code in concept.get("codes", []):
+                code_concept_ids.setdefault(UUID(str(code["id"])), set()).add(
+                    UUID(str(concept["id"]))
+                )
+        approved_code_ids = list(code_concept_ids)
+        batch_concept_ids = {
+            UUID(str(concept_id))
+            for concept_id in (batch.get("input_payload") or {}).get(
+                "concept_ids", []
+            )
+        }
+        snapshot_concept_ids = {
+            UUID(str(concept_id))
+            for concept_id in (snapshot_row["source_concept_ids"] or [])
+        }
+        snapshot_code_ids = {
+            UUID(str(code_id))
+            for code_id in (snapshot_row["source_code_ids"] or [])
+        }
+        if (
+            UUID(str(snapshot_row["interview_id"])) != UUID(str(interview_id))
+            or set(approved_ids) != snapshot_concept_ids
+            or set(approved_code_ids) != snapshot_code_ids
+            or batch_concept_ids != snapshot_concept_ids
+        ):
+            raise ValueError("Stage 2 input snapshot provenance is inconsistent")
         evidence_by_concept_id = {
             UUID(str(row["id"])): [
                 {
@@ -495,7 +702,7 @@ def process_stage2_batch(db_factory, batch, api_key):
                 "content": json.dumps(
                     {
                         "task": "Axial coding and paradigm analysis",
-                        "approved_stage1_concepts": concepts,
+                        "input_snapshot": input_snapshot,
                     },
                     ensure_ascii=False,
                     default=str,
@@ -516,6 +723,8 @@ def process_stage2_batch(db_factory, batch, api_key):
         validated = validate_stage2_batch(
             parsed,
             approved_ids,
+            approved_code_ids,
+            code_concept_ids,
             evidence_by_concept_id,
         )
 
@@ -545,16 +754,72 @@ def process_stage2_batch(db_factory, batch, api_key):
                     "Approved stage version cannot receive AI assessments"
                 )
 
+            existing_proposal = conn.execute(
+                """
+                SELECT id
+                FROM axial_coding_proposals
+                WHERE project_id=%s
+                  AND stage_version_id=%s
+                  AND interview_id=%s
+                  AND researcher_decision='pending'
+                FOR UPDATE
+                """,
+                (project_id, stage_version_id, interview_id),
+            ).fetchone()
+            proposal_id = existing_proposal["id"] if existing_proposal else None
+            if proposal_id:
+                decisions = conn.execute(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM axial_coding_categories
+                        WHERE proposal_id=%s
+                          AND (researcher_decision <> 'pending'
+                               OR paradigm_decision NOT IN ('pending'))
+                    ) OR EXISTS (
+                        SELECT 1 FROM axial_coding_unassigned_inputs
+                        WHERE proposal_id=%s
+                          AND researcher_decision <> 'pending'
+                    ) AS has_decisions
+                    """,
+                    (proposal_id, proposal_id),
+                ).fetchone()
+                if decisions["has_decisions"]:
+                    raise ValueError(
+                        "A researcher decision already exists for this Stage 2 proposal"
+                    )
+                conn.execute(
+                    "DELETE FROM axial_coding_categories WHERE proposal_id=%s",
+                    (proposal_id,),
+                )
+                conn.execute(
+                    "DELETE FROM axial_coding_unassigned_inputs WHERE proposal_id=%s",
+                    (proposal_id,),
+                )
             proposal = conn.execute(
                 """
                 INSERT INTO axial_coding_proposals
                     (project_id, stage_version_id, interview_id,
-                     central_phenomenon, ai_assessment)
-                VALUES (%s, %s, %s, %s, %s)
+                     central_phenomenon, ai_assessment, ai_status,
+                     source_concept_ids, source_code_ids, source_code_links,
+                     evidence_links, central_phenomenon_source_concept_ids,
+                     central_phenomenon_source_code_ids,
+                     central_phenomenon_source_code_links)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (stage_version_id, interview_id)
                 DO UPDATE SET
                     central_phenomenon=EXCLUDED.central_phenomenon,
                     ai_assessment=EXCLUDED.ai_assessment,
+                    ai_status=EXCLUDED.ai_status,
+                    source_concept_ids=EXCLUDED.source_concept_ids,
+                    source_code_ids=EXCLUDED.source_code_ids,
+                    source_code_links=EXCLUDED.source_code_links,
+                    evidence_links=EXCLUDED.evidence_links,
+                    central_phenomenon_source_concept_ids=
+                        EXCLUDED.central_phenomenon_source_concept_ids,
+                    central_phenomenon_source_code_ids=
+                        EXCLUDED.central_phenomenon_source_code_ids,
+                    central_phenomenon_source_code_links=
+                        EXCLUDED.central_phenomenon_source_code_links,
                     updated_at=NOW()
                 WHERE axial_coding_proposals.researcher_decision='pending'
                 RETURNING id
@@ -565,6 +830,27 @@ def process_stage2_batch(db_factory, batch, api_key):
                     interview_id,
                     validated.central_phenomenon,
                     Jsonb(validated.model_dump(mode="json")),
+                    validated.ai_status,
+                    [str(item) for item in approved_ids],
+                    [str(item) for item in approved_code_ids],
+                    Jsonb([
+                        {
+                            "concept_id": str(concept["id"]),
+                            "code_id": str(code["id"]),
+                        }
+                        for concept in concepts
+                        for code in concept.get("codes", [])
+                    ]),
+                    Jsonb([
+                        item.model_dump(mode="json")
+                        for item in validated.central_phenomenon_evidence_links
+                    ]),
+                    [str(item) for item in validated.central_phenomenon_source_concept_ids],
+                    [str(item) for item in validated.central_phenomenon_source_code_ids],
+                    Jsonb([
+                        item.model_dump(mode="json")
+                        for item in validated.central_phenomenon_source_code_links
+                    ]),
                 ),
             ).fetchone()
             if not proposal:
@@ -572,33 +858,82 @@ def process_stage2_batch(db_factory, batch, api_key):
                     "A researcher decision already exists for this Stage 2 proposal"
                 )
 
-            for category in validated.categories:
+            item_ids = {}
+            pending_items = list(validated.items)
+            while pending_items:
+                remaining = []
+                progressed = False
+                for item in pending_items:
+                    if item.parent_key and item.parent_key not in item_ids:
+                        remaining.append(item)
+                        continue
+                    parent_item_id = (
+                        item_ids[item.parent_key] if item.parent_key else None
+                    )
+                    inserted = conn.execute(
+                        """
+                        INSERT INTO axial_coding_categories
+                            (project_id, proposal_id, category_type, item_type,
+                             parent_item_id, proposed_text, description,
+                             abstraction_level, source_concept_ids,
+                             source_code_ids, source_code_links, evidence_links, ai_assessment,
+                             ai_status, paradigm_ai_status, paradigm_ai_assessment,
+                             paradigm_decision)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s,
+                                %s, %s, %s, %s, %s, %s, %s, %s)
+                        RETURNING id
+                        """,
+                        (
+                            project_id,
+                            proposal["id"],
+                            item.category_type,
+                            item.item_type,
+                            parent_item_id,
+                            item.name,
+                            item.description,
+                            item.abstraction_level,
+                            [str(value) for value in item.source_concept_ids],
+                            [str(value) for value in item.source_code_ids],
+                            Jsonb([
+                                link.model_dump(mode="json")
+                                for link in item.source_code_links
+                            ]),
+                            Jsonb([
+                                link.model_dump(mode="json")
+                                for link in item.evidence_links
+                            ]),
+                            Jsonb(item.ai_assessment),
+                            item.ai_status,
+                            item.paradigm_ai_status,
+                            Jsonb(item.paradigm_ai_assessment),
+                            "pending" if item.item_type == "category" else None,
+                        ),
+                    ).fetchone()
+                    item_ids[item.item_key] = inserted["id"]
+                    progressed = True
+                if not progressed:
+                    raise ValueError("Stage 2 item hierarchy contains a cycle")
+                pending_items = remaining
+
+            for unassigned in validated.unassigned_inputs:
                 conn.execute(
                     """
-                    INSERT INTO axial_coding_categories
-                        (project_id, proposal_id, category_type,
-                         proposed_text, source_concept_ids, evidence_links,
-                         ai_assessment, ai_status)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (proposal_id, category_type)
-                    DO UPDATE SET
-                        proposed_text=EXCLUDED.proposed_text,
-                        source_concept_ids=EXCLUDED.source_concept_ids,
-                        evidence_links=EXCLUDED.evidence_links,
-                        ai_assessment=EXCLUDED.ai_assessment,
-                        ai_status=EXCLUDED.ai_status,
-                        updated_at=NOW()
-                    WHERE axial_coding_categories.researcher_decision='pending'
+                    INSERT INTO axial_coding_unassigned_inputs
+                        (project_id, proposal_id, concept_id, source_code_ids,
+                         reason, evidence_links, ai_status)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         project_id,
                         proposal["id"],
-                        category.category_type,
-                        category.proposed_text,
-                        [str(item) for item in category.source_concept_ids],
-                        Jsonb(category.evidence_links),
-                        Jsonb(category.ai_assessment),
-                        category.ai_status,
+                        unassigned.concept_id,
+                        [str(value) for value in unassigned.source_code_ids],
+                        unassigned.reason,
+                        Jsonb([
+                            link.model_dump(mode="json")
+                            for link in unassigned.evidence_links
+                        ]),
+                        unassigned.ai_status,
                     ),
                 )
 
@@ -1309,8 +1644,17 @@ def process_batch(db_factory, batch, api_key):
                 interview_id,
                 concept_ids
             )
+            interview_passages = conn.execute(
+                """
+                SELECT id, source_key, passage_text
+                FROM source_passages
+                WHERE project_id=%s AND interview_id=%s
+                ORDER BY sequence_no, id
+                """,
+                (project_id, interview_id),
+            ).fetchall()
 
-        messages = build_messages(concepts)
+        messages = build_messages(concepts, interview_passages)
 
         ai_result = chat(
             provider=batch["provider"],
@@ -1337,14 +1681,6 @@ def process_batch(db_factory, batch, api_key):
 
         parsed = json.loads(cleaned)
 
-        evidence_by_concept_id = {
-            UUID(str(concept["id"])): [
-                evidence["evidence_text"]
-                for evidence in (concept.get("evidence") or [])
-                if evidence.get("evidence_text")
-            ]
-            for concept in concepts
-        }
         passages_by_concept_id = {
             UUID(str(concept["id"])): {
                 UUID(str(evidence["passage_id"])):
@@ -1355,11 +1691,19 @@ def process_batch(db_factory, batch, api_key):
             for concept in concepts
         }
 
-        validated = validate_stage1_batch(
+        validated = validate_stage1_audit_batch(
             parsed,
             concept_ids,
-            evidence_by_concept_id,
             passages_by_concept_id,
+            {
+                UUID(str(concept["id"])): concept["concept_text"]
+                for concept in concepts
+            },
+            {
+                UUID(str(concept["id"])):
+                    concept.get("original_paradigm_categories") or []
+                for concept in concepts
+            },
         )
 
         with db_factory() as conn:
@@ -1447,25 +1791,108 @@ def process_batch(db_factory, batch, api_key):
                 }
 
             for item in validated.assessments:
+                assessment = item.assessment
+                formulation = assessment.formulation
+                paradigm = assessment.paradigm
+                legacy_status = (
+                    "uncertain"
+                    if (
+                        formulation.outcome == "researcher_review_required"
+                        or paradigm.outcome == "researcher_review_required"
+                    )
+                    else "needs_revision"
+                    if (
+                        formulation.outcome == "needs_revision"
+                        or paradigm.outcome == "needs_revision"
+                    )
+                    else "acceptable"
+                )
+                concept = next(
+                    concept for concept in concepts
+                    if UUID(str(concept["id"])) == item.concept_id
+                )
                 conn.execute(
                     """
                     INSERT INTO concept_reviews
                     (project_id, stage_version_id, concept_id,
-                     ai_assessment, ai_status)
-                    VALUES (%s, %s, %s, %s, %s)
+                     original_paradigm_categories, ai_assessment, ai_status,
+                     ai_formulation_status, ai_formulation_suggestion,
+                     ai_formulation_reasoning, ai_paradigm_status,
+                     ai_paradigm_suggestion, ai_paradigm_reasoning,
+                     evidence_passage_id, evidence_quote,
+                     evidence_assessment, evidence_reasoning)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s, %s)
                     ON CONFLICT (stage_version_id, concept_id)
                     DO UPDATE SET
-                        ai_assessment = EXCLUDED.ai_assessment,
-                        ai_status = EXCLUDED.ai_status,
+                        ai_assessment = CASE
+                            WHEN concept_reviews.formulation_decision='pending'
+                             AND concept_reviews.paradigm_decision='pending'
+                            THEN EXCLUDED.ai_assessment
+                            ELSE concept_reviews.ai_assessment
+                        END,
+                        ai_status = CASE
+                            WHEN concept_reviews.formulation_decision='pending'
+                             AND concept_reviews.paradigm_decision='pending'
+                            THEN EXCLUDED.ai_status
+                            ELSE concept_reviews.ai_status
+                        END,
+                        ai_formulation_status = CASE
+                            WHEN concept_reviews.formulation_decision='pending'
+                            THEN EXCLUDED.ai_formulation_status
+                            ELSE concept_reviews.ai_formulation_status
+                        END,
+                        ai_formulation_suggestion = CASE
+                            WHEN concept_reviews.formulation_decision='pending'
+                            THEN EXCLUDED.ai_formulation_suggestion
+                            ELSE concept_reviews.ai_formulation_suggestion
+                        END,
+                        ai_formulation_reasoning = CASE
+                            WHEN concept_reviews.formulation_decision='pending'
+                            THEN EXCLUDED.ai_formulation_reasoning
+                            ELSE concept_reviews.ai_formulation_reasoning
+                        END,
+                        ai_paradigm_status = CASE
+                            WHEN concept_reviews.paradigm_decision IN
+                                 ('pending','researcher_review_required')
+                            THEN EXCLUDED.ai_paradigm_status
+                            ELSE concept_reviews.ai_paradigm_status
+                        END,
+                        ai_paradigm_suggestion = CASE
+                            WHEN concept_reviews.paradigm_decision IN
+                                 ('pending','researcher_review_required')
+                            THEN EXCLUDED.ai_paradigm_suggestion
+                            ELSE concept_reviews.ai_paradigm_suggestion
+                        END,
+                        ai_paradigm_reasoning = CASE
+                            WHEN concept_reviews.paradigm_decision IN
+                                 ('pending','researcher_review_required')
+                            THEN EXCLUDED.ai_paradigm_reasoning
+                            ELSE concept_reviews.ai_paradigm_reasoning
+                        END,
+                        evidence_passage_id = EXCLUDED.evidence_passage_id,
+                        evidence_quote = EXCLUDED.evidence_quote,
+                        evidence_assessment = EXCLUDED.evidence_assessment,
+                        evidence_reasoning = EXCLUDED.evidence_reasoning,
                         updated_at = NOW()
-                    WHERE concept_reviews.researcher_decision = 'pending'
                     """,
                     (
                         batch["project_id"],
                         batch["stage_version_id"],
                         item.concept_id,
-                        Jsonb(item.ai_assessment.model_dump(mode="json")),
-                        item.ai_status
+                        Jsonb(concept.get("original_paradigm_categories") or []),
+                        Jsonb(assessment.model_dump(mode="json")),
+                        legacy_status,
+                        formulation.outcome,
+                        formulation.proposed_text,
+                        formulation.reasoning,
+                        paradigm.outcome,
+                        paradigm.proposed_category,
+                        paradigm.reasoning,
+                        assessment.evidence_passage_id,
+                        assessment.evidence_quote,
+                        assessment.evidence_assessment,
+                        assessment.evidence_reasoning,
                     )
                 )
 
@@ -1501,11 +1928,19 @@ def process_batch(db_factory, batch, api_key):
 
     except Exception as error:
         error_text = str(error)
-        non_retryable = (
+        provider_category = (
+            error.category if isinstance(error, ProviderError) else None
+        )
+        fatal_provider_error = provider_category in {
+            "authentication", "model", "missing_api_key", "quota",
+            "unsupported_provider",
+        }
+        non_retryable = fatal_provider_error or (
             "Approved stage version cannot receive AI assessments"
             in error_text
         )
         is_rate_limit = (
+            provider_category == "rate_limit" or
             "429" in error_text or
             "rate_limit_exceeded" in error_text
         )
@@ -1578,6 +2013,7 @@ def process_batch(db_factory, batch, api_key):
             "batch_index": batch["batch_index"],
             "retrying": not final_failure,
             "rate_limited": is_rate_limit,
+            "stop_job": provider_category == "quota",
             "retry_delay": delay
         }
     finally:
@@ -1675,6 +2111,23 @@ def run_job(db_factory, job_id):
             batch["job_id"] = job_id
 
             result = process_batch(db_factory, batch, api_key)
+
+            if result.get("stop_job"):
+                with db_factory() as conn:
+                    conn.execute(
+                        """
+                        UPDATE analysis_batches
+                        SET status='failed',
+                            error_message='Provider quota is unavailable',
+                            next_retry_at=NULL,
+                            finished_at=NOW(),
+                            updated_at=NOW()
+                        WHERE job_id=%s AND status='queued'
+                        """,
+                        (job_id,),
+                    )
+                    update_job_status(conn, job_id)
+                return
 
             # Groq TPM protection: keep at least 65 seconds between requests.
             if result["success"] or result.get("retrying"):

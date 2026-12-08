@@ -1,0 +1,8 @@
+# Local environment files may contain secrets.
+.env
+.env.*
+!.env.example
+frontend/.env
+frontend/.env.*
+backend/.env
+backend/.env.*

@@ -5,7 +5,7 @@ import pytest
 
 from app import job_engine
 from app import main
-from app.schemas import validate_stage1_batch
+from app.schemas import validate_stage1_audit_batch, validate_stage1_batch
 from app.schemas import validate_stage2_batch
 from app.schemas import validate_phase4_batch
 from app.schemas import validate_phase5_batch
@@ -29,6 +29,28 @@ def concept_id_assessment(concept_id, passage_id=None):
             "code_reasoning": "تناسب کد برای داوری قطعی روشن نیست.",
             "reasoning": "دامنه مفهوم از متن فراتر است.",
             "confidence": 0.35,
+        },
+    }
+
+
+def audit_assessment(concept_id, passage_id=None, *, source_available=True):
+    return {
+        "concept_id": str(concept_id),
+        "assessment": {
+            "formulation": {
+                "outcome": "needs_revision",
+                "proposed_text": "عبارت دقیق‌تر بر اساس متن مصاحبه",
+                "reasoning": "صورت‌بندی فعلی بیش از متن ادعا می‌کند.",
+            },
+            "paradigm": {
+                "outcome": "needs_revision",
+                "proposed_category": "context",
+                "reasoning": "این مفهوم شرایط زمینه‌ای را توصیف می‌کند.",
+            },
+            "evidence_passage_id": str(passage_id) if source_available else None,
+            "evidence_quote": "عبارت شاهد دقیق" if source_available else None,
+            "evidence_assessment": "sufficient" if source_available else "source_not_found",
+            "evidence_reasoning": "نقل‌قول عیناً از بند منبع است." if source_available else "بند منبع در دسترس نیست.",
         },
     }
 
@@ -141,6 +163,255 @@ def test_stage1_validation_requires_passage_id_for_quote():
         )
 
 
+def test_stage1_audit_validates_independent_assessments_and_traceable_evidence():
+    concept_id = uuid4()
+    passage_id = uuid4()
+    response = {
+        "assessments": [
+            {
+                "concept_id": str(concept_id),
+                "assessment": {
+                    "formulation": {
+                        "outcome": "approved_unchanged",
+                        "proposed_text": None,
+                        "reasoning": "صورت‌بندی دقیق است.",
+                    },
+                    "paradigm": {
+                        "outcome": "needs_revision",
+                        "proposed_category": "context",
+                        "reasoning": "نقش مفهوم به شرایط زمینه‌ای مربوط است.",
+                    },
+                    "evidence_passage_id": str(passage_id),
+                    "evidence_quote": "نقل‌قول دقیق",
+                    "evidence_assessment": "sufficient",
+                    "evidence_reasoning": "این عبارت در بند اصلی وجود دارد.",
+                },
+            }
+        ]
+    }
+
+    result = validate_stage1_audit_batch(
+        response,
+        [concept_id],
+        {concept_id: {passage_id: "متن شامل نقل‌قول دقیق در ادامه"}},
+    )
+    assert result.assessments[0].assessment.formulation.outcome == "approved_unchanged"
+    assert result.assessments[0].assessment.paradigm.outcome == "needs_revision"
+
+    with pytest.raises(ValueError, match="does not come"):
+        validate_stage1_audit_batch(
+            response,
+            [concept_id],
+            {concept_id: {passage_id: "متن دیگری"}},
+        )
+
+
+def test_stage1_audit_allows_explicit_review_when_source_is_unavailable():
+    concept_id = uuid4()
+    response = {
+        "assessments": [
+            {
+                "concept_id": str(concept_id),
+                "assessment": {
+                    "formulation": {
+                        "outcome": "researcher_review_required",
+                        "proposed_text": None,
+                        "reasoning": "منبع برای داوری در دسترس نیست.",
+                    },
+                    "paradigm": {
+                        "outcome": "researcher_review_required",
+                        "proposed_category": None,
+                        "reasoning": "منبع برای داوری در دسترس نیست.",
+                    },
+                    "evidence_passage_id": None,
+                    "evidence_quote": None,
+                    "evidence_assessment": "source_not_found",
+                    "evidence_reasoning": "بند منبع شناسایی نشد.",
+                },
+            }
+        ]
+    }
+    result = validate_stage1_audit_batch(response, [concept_id], {concept_id: {}})
+    assert result.assessments[0].assessment.evidence_assessment == "source_not_found"
+
+    response["assessments"][0]["assessment"]["formulation"]["outcome"] = (
+        "approved_unchanged"
+    )
+    with pytest.raises(ValueError, match="requires researcher review"):
+        validate_stage1_audit_batch(response, [concept_id], {concept_id: {}})
+
+
+def test_stage1_audit_normalizes_redundant_unchanged_values_without_changing_originals():
+    concept_id = uuid4()
+    passage_id = uuid4()
+    response = {
+        "assessments": [{
+            "concept_id": str(concept_id),
+            "assessment": {
+                "formulation": {
+                    "outcome": "approved_unchanged",
+                    "proposed_text": "صورت‌بندی فعلی",
+                    "reasoning": "صورت‌بندی فعلی دقیق است.",
+                },
+                "paradigm": {
+                    "outcome": "approved_unchanged",
+                    "proposed_category": "context",
+                    "reasoning": "طبقه زمینه‌ای درست است.",
+                },
+                "evidence_passage_id": str(passage_id),
+                "evidence_quote": "شاهد دقیق",
+                "evidence_assessment": "sufficient",
+                "evidence_reasoning": "شاهد عیناً در بند پیوندخورده است.",
+            },
+        }],
+    }
+
+    result = validate_stage1_audit_batch(
+        response,
+        [concept_id],
+        {concept_id: {passage_id: "متن شامل شاهد دقیق"}},
+        {concept_id: "صورت‌بندی فعلی"},
+        {concept_id: [{"category": "Contextual conditions"}]},
+    )
+
+    assert result.assessments[0].assessment.formulation.proposed_text is None
+    assert result.assessments[0].assessment.paradigm.proposed_category is None
+    assert response["assessments"][0]["assessment"]["paradigm"]["proposed_category"] == "context"
+
+
+def test_stage1_audit_rejects_proposal_conflicting_with_unchanged_assessment():
+    concept_id = uuid4()
+    response = {
+        "assessments": [{
+            "concept_id": str(concept_id),
+            "assessment": {
+                "formulation": {
+                    "outcome": "approved_unchanged",
+                    "proposed_text": None,
+                    "reasoning": "صورت‌بندی فعلی دقیق است.",
+                },
+                "paradigm": {
+                    "outcome": "approved_unchanged",
+                    "proposed_category": "consequences",
+                    "reasoning": "طبقه فعلی درست است.",
+                },
+                "evidence_passage_id": None,
+                "evidence_quote": None,
+                "evidence_assessment": "source_not_found",
+                "evidence_reasoning": "منبع موجود نیست.",
+            },
+        }],
+    }
+
+    with pytest.raises(ValueError, match="different proposal"):
+        validate_stage1_audit_batch(
+            response,
+            [concept_id],
+            {concept_id: {}},
+            {concept_id: "صورت‌بندی فعلی"},
+            {concept_id: [{"category": "context"}]},
+        )
+
+
+def test_stage1_audit_rejects_non_short_source_quotation():
+    concept_id = uuid4()
+    passage_id = uuid4()
+    quote = "ن" * 241
+    response = {
+        "assessments": [
+            {
+                "concept_id": str(concept_id),
+                "assessment": {
+                    "formulation": {
+                        "outcome": "approved_unchanged",
+                        "reasoning": "صورت‌بندی دقیق است.",
+                    },
+                    "paradigm": {
+                        "outcome": "approved_unchanged",
+                        "reasoning": "طبقه‌بندی دقیق است.",
+                    },
+                    "evidence_passage_id": str(passage_id),
+                    "evidence_quote": quote,
+                    "evidence_assessment": "sufficient",
+                    "evidence_reasoning": "نقل‌قول عیناً در متن وجود دارد.",
+                },
+            }
+        ]
+    }
+
+    with pytest.raises(ValueError, match="String should have at most 240 characters"):
+        validate_stage1_audit_batch(
+            response,
+            [concept_id],
+            {concept_id: {passage_id: quote}},
+        )
+
+
+def test_researcher_assessments_are_persisted_independently(monkeypatch):
+    project_id = uuid4()
+    review_id = uuid4()
+
+    class DecisionConnection(FakeConnection):
+        def execute(self, sql, params=None):
+            self.executed.append((sql, params))
+            if "FROM research_projects" in sql:
+                return FakeResult(fetchone={"id": project_id, "status": "active"})
+            if "FROM concept_reviews cr" in sql:
+                return FakeResult(fetchone={
+                    "id": review_id,
+                    "project_id": project_id,
+                    "concept_id": uuid4(),
+                    "ai_formulation_suggestion": "پیشنهاد صورت‌بندی",
+                    "ai_paradigm_suggestion": "context",
+                    "original_paradigm_categories": [
+                        {"id": str(uuid4()), "category": "context"}
+                    ],
+                    "original_concept_text": "مفهوم اصلی",
+                    "version_status": "draft",
+                })
+            return FakeResult()
+
+    connection = DecisionConnection()
+    monkeypatch.setattr(main, "get_db", lambda: connection)
+    monkeypatch.setattr(main, "write_audit", lambda *args: None)
+
+    main.decide_concept_review(
+        project_id,
+        review_id,
+        main.ConceptReviewDecision(
+            dimension="formulation",
+            decision="approved_original",
+        ),
+    )
+    main.decide_concept_review(
+        project_id,
+        review_id,
+        main.ConceptReviewDecision(
+            dimension="paradigm",
+            decision="accepted_suggestion",
+        ),
+    )
+
+    updates = [
+        (sql, params)
+        for sql, params in connection.executed
+        if sql.lstrip().startswith("UPDATE concept_reviews")
+    ]
+    assert "formulation_decision=%s" in updates[0][0]
+    assert "paradigm_decision=%s" not in updates[0][0]
+    assert updates[0][1][1] == "مفهوم اصلی"
+    assert "paradigm_decision=%s" in updates[1][0]
+    assert "formulation_decision=%s" not in updates[1][0]
+    assert updates[1][1][1] == "context"
+
+    events = [
+        params
+        for sql, params in connection.executed
+        if "INSERT INTO concept_review_events" in sql
+    ]
+    assert [event[6] for event in events] == ["formulation", "paradigm"]
+
+
 class FakeConnection:
     def __init__(self):
         self.executed = []
@@ -216,7 +487,7 @@ def test_interview_1_mocked_complete_batch_flow(monkeypatch):
         lambda **kwargs: {
             "content": json.dumps(
                 {"assessments": [
-                    concept_id_assessment(concept_id, passage_id)
+                    audit_assessment(concept_id, passage_id)
                 ]},
                 ensure_ascii=False,
             ),
@@ -243,7 +514,7 @@ def test_interview_1_mocked_complete_batch_flow(monkeypatch):
         if "INSERT INTO concept_reviews" in sql
     ]
     assert insert_calls
-    assert isinstance(insert_calls[0][3].obj, dict)
+    assert isinstance(insert_calls[0][4].obj, dict)
 
 
 @pytest.mark.parametrize("job_status", ["paused", "cancelled"])
@@ -271,6 +542,8 @@ def test_terminal_job_does_not_persist_assessment(monkeypatch, job_status):
         "load_batch_concepts",
         lambda conn, project_id, interview_id, concept_ids: [{
             "id": concept_id,
+            "concept_text": "مفهوم اولیه",
+            "original_paradigm_categories": [{"category": "context"}],
             "evidence": [{
                 "passage_id": passage_id,
                 "passage_text": "عبارت شاهد دقیق در متن مصاحبه",
@@ -284,7 +557,7 @@ def test_terminal_job_does_not_persist_assessment(monkeypatch, job_status):
         lambda **kwargs: {
             "content": json.dumps(
                 {"assessments": [
-                    concept_id_assessment(concept_id, passage_id)
+                    audit_assessment(concept_id, passage_id)
                 ]},
                 ensure_ascii=False,
             ),
@@ -318,6 +591,8 @@ def test_batch_malformed_json_is_not_persisted_as_assessment(monkeypatch):
         "load_batch_concepts",
         lambda conn, project_id, interview_id, concept_ids: [{
             "id": concept_id,
+            "concept_text": "مفهوم اولیه",
+            "original_paradigm_categories": [{"category": "context"}],
             "evidence": [{
                 "passage_id": passage_id,
                 "passage_text": "عبارت شاهد دقیق در متن مصاحبه",
@@ -373,7 +648,7 @@ def test_batch_truncated_response_is_retried_without_persistence(monkeypatch):
         lambda **kwargs: {
             "content": json.dumps(
                 {"assessments": [
-                    concept_id_assessment(concept_id, passage_id)
+                    audit_assessment(concept_id, passage_id)
                 ]}
             ),
             "metadata": {"finish_reason": "length"},
@@ -461,6 +736,8 @@ def test_approved_version_blocks_assessment_without_retry(monkeypatch):
         "load_batch_concepts",
         lambda conn, project_id, interview_id, concept_ids: [{
             "id": concept_id,
+            "concept_text": "مفهوم اولیه",
+            "original_paradigm_categories": [{"category": "context"}],
             "evidence": [{
                 "passage_id": passage_id,
                 "passage_text": "عبارت شاهد دقیق در متن مصاحبه",
@@ -474,7 +751,7 @@ def test_approved_version_blocks_assessment_without_retry(monkeypatch):
         lambda **kwargs: {
             "content": json.dumps(
                 {"assessments": [
-                    concept_id_assessment(concept_id, passage_id)
+                    audit_assessment(concept_id, passage_id)
                 ]},
                 ensure_ascii=False,
             ),
@@ -533,13 +810,6 @@ def test_orphaned_running_job_and_batches_are_recovered():
 
 
 def stage2_response(concept_id, passage_id):
-    types = [
-        "causal_conditions",
-        "context",
-        "intervening_conditions",
-        "action_interaction",
-        "consequences",
-    ]
     evidence = [{
         "concept_id": str(concept_id),
         "passage_id": str(passage_id),
@@ -547,26 +817,51 @@ def stage2_response(concept_id, passage_id):
     }]
     return {
         "central_phenomenon": "پدیده محوری پیشنهادی",
-        "categories": [
-            {
-                "category_type": category_type,
-                "proposed_text": f"مفهوم پیشنهادی برای {category_type}",
-                "source_concept_ids": [str(concept_id)],
-                "evidence_links": evidence,
-                "ai_status": "acceptable",
-                "ai_assessment": {"confidence": 0.8},
-            }
-            for category_type in types
-        ],
+        "central_phenomenon_source_concept_ids": [str(concept_id)],
+        "central_phenomenon_evidence_links": [dict(evidence[0])],
+        "ai_status": "acceptable",
+        "ai_assessment": {"confidence": 0.8},
+        "items": [{
+            "item_key": "cat-1",
+            "parent_key": None,
+            "item_type": "category",
+            "name": "مقوله پیشنهادی",
+            "description": "توضیح مستند",
+            "abstraction_level": 0,
+            "category_type": "context",
+            "paradigm_ai_status": "acceptable",
+            "source_concept_ids": [str(concept_id)],
+            "source_code_ids": [],
+            "evidence_links": [dict(evidence[0])],
+            "ai_status": "acceptable",
+            "ai_assessment": {"confidence": 0.8},
+        }, {
+            "item_key": "sub-1",
+            "parent_key": "cat-1",
+            "item_type": "subcategory",
+            "name": "زیرمقوله پیشنهادی",
+            "description": None,
+            "abstraction_level": 1,
+            "category_type": None,
+            "paradigm_ai_status": None,
+            "source_concept_ids": [str(concept_id)],
+            "source_code_ids": [],
+            "evidence_links": [dict(evidence[0])],
+            "ai_status": "acceptable",
+            "ai_assessment": {},
+        }],
+        "unassigned_inputs": [],
     }
 
 
-def test_stage2_validation_accepts_all_five_categories():
+def test_stage2_validation_accepts_open_category_hierarchy():
     concept_id = uuid4()
     passage_id = uuid4()
     result = validate_stage2_batch(
         stage2_response(concept_id, passage_id),
         [concept_id],
+        [],
+        {},
         {
             concept_id: [{
                 "passage_id": passage_id,
@@ -574,19 +869,21 @@ def test_stage2_validation_accepts_all_five_categories():
             }],
         },
     )
-    assert len(result.categories) == 5
+    assert len(result.items) == 2
     assert result.central_phenomenon == "پدیده محوری پیشنهادی"
 
 
-def test_stage2_validation_rejects_missing_category():
+def test_stage2_validation_rejects_missing_item_parent():
     concept_id = uuid4()
     passage_id = uuid4()
     response = stage2_response(concept_id, passage_id)
-    response["categories"].pop()
-    with pytest.raises(ValueError):
+    response["items"][1]["parent_key"] = "missing"
+    with pytest.raises(ValueError, match="parent_key"):
         validate_stage2_batch(
             response,
             [concept_id],
+            [],
+            {},
             {concept_id: [{
                 "passage_id": passage_id,
                 "passage_text": "عبارت شاهد دقیق",
@@ -599,12 +896,162 @@ def test_stage2_validation_rejects_unapproved_concept_evidence():
     other_id = uuid4()
     passage_id = uuid4()
     response = stage2_response(approved_id, passage_id)
-    response["categories"][0]["source_concept_ids"] = [str(other_id)]
+    response["items"][0]["source_concept_ids"] = [str(other_id)]
     with pytest.raises(ValueError, match="approved Stage 1"):
         validate_stage2_batch(
             response,
             [approved_id],
+            [],
+            {},
             {approved_id: [{
+                "passage_id": passage_id,
+                "passage_text": "عبارت شاهد دقیق",
+            }]},
+        )
+
+
+def test_stage2_validation_rejects_quotes_from_unlinked_passages():
+    concept_id = uuid4()
+    passage_id = uuid4()
+    response = stage2_response(concept_id, passage_id)
+    response["items"][0]["evidence_links"][0]["evidence_quote"] = "ساختگی"
+    with pytest.raises(ValueError, match="exact linked passage"):
+        validate_stage2_batch(
+            response,
+            [concept_id],
+            [],
+            {},
+            {concept_id: [{
+                "passage_id": passage_id,
+                "passage_text": "عبارت شاهد دقیق",
+            }]},
+        )
+
+
+def test_stage2_validation_preserves_confirmed_code_association():
+    concept_id = uuid4()
+    passage_id = uuid4()
+    code_id = uuid4()
+    response = stage2_response(concept_id, passage_id)
+    item = response["items"][0]
+    response["items"] = [item]
+    item["source_code_ids"] = [str(code_id)]
+    item["source_code_links"] = [{
+        "concept_id": str(concept_id),
+        "code_id": str(code_id),
+    }]
+    response["central_phenomenon_source_code_ids"] = [str(code_id)]
+    response["central_phenomenon_source_code_links"] = [{
+        "concept_id": str(concept_id),
+        "code_id": str(code_id),
+    }]
+    response["central_phenomenon_evidence_links"][0]["code_id"] = str(code_id)
+    item["evidence_links"][0]["code_id"] = str(code_id)
+
+    validate_stage2_batch(
+        response,
+        [concept_id],
+        [code_id],
+        {code_id: {concept_id}},
+        {concept_id: [{
+            "passage_id": passage_id,
+            "passage_text": "عبارت شاهد دقیق",
+        }]},
+    )
+
+    with pytest.raises(ValueError, match="original association"):
+        validate_stage2_batch(
+            response,
+            [concept_id],
+            [code_id],
+            {code_id: {uuid4()}},
+            {concept_id: [{
+                "passage_id": passage_id,
+                "passage_text": "عبارت شاهد دقیق",
+            }]},
+        )
+
+
+def test_stage2_validation_rejects_code_not_confirmed_by_researcher():
+    concept_id = uuid4()
+    passage_id = uuid4()
+    code_id = uuid4()
+    response = stage2_response(concept_id, passage_id)
+    item = response["items"][0]
+    item["source_code_ids"] = [str(code_id)]
+    item["source_code_links"] = [{
+        "concept_id": str(concept_id),
+        "code_id": str(code_id),
+    }]
+    with pytest.raises(ValueError, match="researcher-confirmed"):
+        validate_stage2_batch(
+            response,
+            [concept_id],
+            [],
+            {code_id: {concept_id}},
+            {concept_id: [{
+                "passage_id": passage_id,
+                "passage_text": "عبارت شاهد دقیق",
+            }]},
+        )
+
+
+def test_stage2_validation_requires_reason_for_unassigned_confirmed_code():
+    concept_id = uuid4()
+    passage_id = uuid4()
+    code_id = uuid4()
+    response = stage2_response(concept_id, passage_id)
+    response["items"][0]["source_code_ids"] = []
+
+    with pytest.raises(ValueError, match="unassigned reason"):
+        validate_stage2_batch(
+            response,
+            [concept_id],
+            [code_id],
+            {code_id: {concept_id}},
+            {concept_id: [{
+                "passage_id": passage_id,
+                "passage_text": "عبارت شاهد دقیق",
+            }]},
+        )
+
+
+def test_stage2_validation_requires_reason_for_unassigned_concepts():
+    concept_id = uuid4()
+    passage_id = uuid4()
+    response = stage2_response(concept_id, passage_id)
+    response["items"] = []
+    response["unassigned_inputs"] = [{
+        "concept_id": str(concept_id),
+        "source_code_ids": [],
+        "reason": "این مفهوم با شواهد موجود به مقوله‌ای متصل نیست.",
+        "evidence_links": [{
+            "concept_id": str(concept_id),
+            "passage_id": str(passage_id),
+            "evidence_quote": "عبارت شاهد دقیق",
+        }],
+        "ai_status": "uncertain",
+    }]
+    result = validate_stage2_batch(
+        response,
+        [concept_id],
+        [],
+        {},
+        {concept_id: [{
+            "passage_id": passage_id,
+            "passage_text": "عبارت شاهد دقیق",
+        }]},
+    )
+    assert len(result.unassigned_inputs) == 1
+
+    response["unassigned_inputs"] = []
+    with pytest.raises(ValueError, match="unassigned reason"):
+        validate_stage2_batch(
+            response,
+            [concept_id],
+            [],
+            {},
+            {concept_id: [{
                 "passage_id": passage_id,
                 "passage_text": "عبارت شاهد دقیق",
             }]},

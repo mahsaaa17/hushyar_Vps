@@ -83,10 +83,43 @@ export type InterviewAnalysisInput = {
 }
 
 export type ConceptReview = {
-  review_id: string
+  review_id: string | null
+  interview_id: string
   concept_id: string
   ai_assessment: Record<string, unknown>
   ai_status: string
+  ai_formulation_status:
+    | 'approved_unchanged'
+    | 'needs_revision'
+    | 'researcher_review_required'
+    | null
+  ai_formulation_suggestion: string | null
+  ai_formulation_reasoning: string | null
+  ai_paradigm_status:
+    | 'approved_unchanged'
+    | 'needs_revision'
+    | 'researcher_review_required'
+    | null
+  ai_paradigm_suggestion: string | null
+  ai_paradigm_reasoning: string | null
+  evidence_passage_id: string | null
+  evidence_quote: string | null
+  evidence_assessment: 'sufficient' | 'insufficient' | 'source_not_found' | null
+  evidence_reasoning: string | null
+  original_paradigm_categories: Array<{
+    id: string
+    category: string
+  }>
+  formulation_decision: string
+  paradigm_decision: string
+  overall_review_status: string
+  approved_paradigm_category: string | null
+  formulation_researcher_comment: string | null
+  paradigm_researcher_comment: string | null
+  formulation_reviewed_by: string | null
+  formulation_reviewed_at: string | null
+  paradigm_reviewed_by: string | null
+  paradigm_reviewed_at: string | null
   researcher_decision: string
   approved_concept_text: string | null
   approved_code_id: string | null
@@ -105,7 +138,7 @@ export type ConceptReview = {
     passage_id: string
     source_key: string
     passage_text: string
-    evidence_text: string
+    evidence_text: string | null
   }>
 }
 
@@ -149,17 +182,66 @@ export type AnalysisJobResponse = {
 
 export type AxialCategory = {
   category_id: string
-  category_type: string
+  item_type: 'category' | 'subcategory' | 'property' | 'dimension'
+  parent_item_id: string | null
+  category_type: string | null
+  approved_category_type: string | null
   proposed_text: string
+  description: string | null
+  abstraction_level: number
   source_concept_ids: string[]
+  source_code_ids: string[]
+  source_code_links: Array<{ concept_id: string; code_id: string }>
   evidence_links: Array<Record<string, unknown>>
+  central_phenomenon_source_concept_ids: string[]
+  central_phenomenon_source_code_ids: string[]
+  central_phenomenon_source_code_links: Array<{
+    concept_id: string
+    code_id: string
+  }>
   ai_assessment: Record<string, unknown>
   ai_status: string
+  paradigm_ai_status: string | null
+  paradigm_ai_assessment: Record<string, unknown>
+  paradigm_decision: string | null
+  paradigm_researcher_comment: string | null
+  paradigm_reviewed_by: string | null
+  paradigm_reviewed_at: string | null
   researcher_decision: string
   approved_text: string | null
   researcher_comment: string | null
   reviewed_by: string | null
   reviewed_at: string | null
+}
+
+export type AxialUnassignedInput = {
+  id: string
+  concept_id: string
+  source_code_ids: string[]
+  reason: string
+  evidence_links: Array<Record<string, unknown>>
+  ai_status: string
+  researcher_decision: string
+  researcher_comment: string | null
+  reviewed_by: string | null
+  reviewed_at: string | null
+}
+
+export type Stage2InputPreview = {
+  project_id: string
+  stage_version_id: string
+  stage1_version_id: string
+  interview_id: string
+  passage_count: number
+  concept_count: number
+  code_count: number
+  codes: Array<{
+    id: string
+    code_text: string
+    description: string | null
+    concept_ids: string[]
+    concept_source_keys: string[]
+  }>
 }
 
 export type AxialProposal = {
@@ -170,9 +252,24 @@ export type AxialProposal = {
   central_phenomenon: string
   ai_assessment: Record<string, unknown>
   ai_status: string
+  source_concept_ids: string[]
+  source_code_ids: string[]
+  source_code_links: Array<{ concept_id: string; code_id: string }>
+  evidence_links: Array<Record<string, unknown>>
   researcher_decision: string
   approved_central_phenomenon: string | null
   categories: AxialCategory[]
+  unassigned_inputs: AxialUnassignedInput[]
+  summary: {
+    category_count: number
+    subcategory_count: number
+    property_count: number
+    dimension_count: number
+    pending_item_decisions: number
+    pending_paradigm_decisions: number
+    unassigned_count: number
+    pending_unassigned_decisions: number
+  }
 }
 
 export type ParadigmRepositoryItem = {
