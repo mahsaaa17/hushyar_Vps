@@ -24,6 +24,7 @@ class Connection:
         self.interview_id = interview_id
         self.concept_ids = concept_ids
         self.executed = []
+        self.active_job_id = None
 
     def __enter__(self):
         return self
@@ -49,7 +50,9 @@ class Connection:
         if "from meaningful_concepts" in normalized:
             return Result(many=[{"id": item} for item in self.concept_ids])
         if "from analysis_jobs" in normalized and normalized.startswith("select id"):
-            return Result()
+            return Result(
+                {"id": self.active_job_id} if self.active_job_id else None
+            )
         if normalized.startswith("insert into analysis_jobs"):
             return Result({
                 "id": uuid4(),
@@ -126,3 +129,24 @@ def test_stage1_job_rejects_missing_concepts_with_clear_prerequisite_error(
 
     assert error.value.status_code == 409
     assert error.value.detail == "This interview has no concepts"
+
+
+def test_stage1_job_duplicate_reports_the_existing_job_id(monkeypatch):
+    concept_ids = [uuid4()]
+    project_id, version_id, interview_id, connection, _ = create_endpoint_fixture(
+        monkeypatch, concept_ids
+    )
+    existing_job_id = uuid4()
+    connection.active_job_id = existing_job_id
+
+    with pytest.raises(main.HTTPException) as error:
+        main.create_analysis_job(
+            project_id,
+            main.Stage1JobCreate(
+                stage_version_id=version_id,
+                interview_id=interview_id,
+            ),
+        )
+
+    assert error.value.status_code == 409
+    assert str(existing_job_id) in error.value.detail

@@ -7,6 +7,7 @@ import type {
   ConceptReview,
   AnalysisJobResponse,
   AxialProposal,
+  Stage2InputPreview,
   ParadigmRepositoryItem,
   CategoryDevelopmentItem,
   MergeProposal,
@@ -140,6 +141,10 @@ export const jobsApi = {
     request<AnalysisJobResponse>(
       `/projects/${encodeURIComponent(projectId)}/analysis-jobs/${encodeURIComponent(jobId)}`,
     ),
+  active: (projectId: string, versionId: string) =>
+    request<AnalysisJobResponse | null>(
+      `/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}/active-analysis-job`,
+    ),
   run: (projectId: string, jobId: string) =>
     request<Record<string, unknown>>(
       `/projects/${encodeURIComponent(projectId)}/analysis-jobs/${encodeURIComponent(jobId)}/run`,
@@ -163,6 +168,14 @@ export const jobsApi = {
 }
 
 export const stage2Api = {
+  inputPreview: (
+    projectId: string,
+    versionId: string,
+    interviewId: string,
+  ) =>
+    request<Stage2InputPreview>(
+      `/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}/stage2-input?interview_id=${encodeURIComponent(interviewId)}`,
+    ),
   get: (projectId: string, versionId: string) =>
     request<AxialProposal>(
       `/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}/axial-coding`,
@@ -175,6 +188,24 @@ export const stage2Api = {
   decideCategory: (projectId: string, categoryId: string, payload: Record<string, unknown>) =>
     request<Record<string, unknown>>(
       `/projects/${encodeURIComponent(projectId)}/axial-coding/categories/${encodeURIComponent(categoryId)}/decision`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+    ),
+  decideClassification: (
+    projectId: string,
+    itemId: string,
+    payload: Record<string, unknown>,
+  ) =>
+    request<Record<string, unknown>>(
+      `/projects/${encodeURIComponent(projectId)}/axial-coding/items/${encodeURIComponent(itemId)}/classification`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+    ),
+  decideUnassigned: (
+    projectId: string,
+    unassignedId: string,
+    payload: Record<string, unknown>,
+  ) =>
+    request<Record<string, unknown>>(
+      `/projects/${encodeURIComponent(projectId)}/axial-coding/unassigned/${encodeURIComponent(unassignedId)}/decision`,
       { method: 'PATCH', body: JSON.stringify(payload) },
     ),
 }

@@ -19,6 +19,7 @@ from fastapi import BackgroundTasks
 
 from app import job_engine
 from app import main
+from app.ai_service import ProviderError
 from app.schemas import validate_stage1_batch
 
 
@@ -54,6 +55,18 @@ def connection():
 @pytest.fixture(autouse=True)
 def clean_database():
     with connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO research_stages (stage_number, stage_name)
+            VALUES
+                (1, 'Stage 1'),
+                (2, 'Stage 2'),
+                (3, 'Stage 3'),
+                (4, 'Stage 4'),
+                (5, 'Stage 5')
+            ON CONFLICT (stage_number) DO NOTHING
+            """
+        )
         conn.execute(
             """
             TRUNCATE
@@ -197,6 +210,28 @@ def assessment(concept_id, passage_id):
     }
 
 
+def audit_assessment(concept_id, passage_id):
+    return {
+        "concept_id": str(concept_id),
+        "assessment": {
+            "formulation": {
+                "outcome": "approved_unchanged",
+                "proposed_text": None,
+                "reasoning": "صورت‌بندی دقیق و وفادار است.",
+            },
+            "paradigm": {
+                "outcome": "researcher_review_required",
+                "proposed_category": None,
+                "reasoning": "داده برای تشخیص نقش پارادایمی کافی نیست.",
+            },
+            "evidence_passage_id": str(passage_id),
+            "evidence_quote": "عبارت شاهد دقیق",
+            "evidence_assessment": "sufficient",
+            "evidence_reasoning": "عبارت عیناً در بند اصلی وجود دارد.",
+        },
+    }
+
+
 def db_factory():
     return connection()
 
@@ -292,7 +327,7 @@ def test_terminal_transition_racing_persistence_does_not_write_review(
         return {
             "content": json.dumps(
                 {"assessments": [
-                    assessment(data["concept_ids"][0], data["passage_id"])
+                    audit_assessment(data["concept_ids"][0], data["passage_id"])
                 ]}
             ),
             "metadata": {"finish_reason": "stop"},
@@ -337,7 +372,7 @@ def test_approved_version_protects_real_persistence(monkeypatch):
         lambda **kwargs: {
             "content": json.dumps(
                 {"assessments": [
-                    assessment(data["concept_ids"][0], data["passage_id"])
+                    audit_assessment(data["concept_ids"][0], data["passage_id"])
                 ]}
             ),
             "metadata": {"finish_reason": "stop"},
@@ -351,6 +386,143 @@ def test_approved_version_protects_real_persistence(monkeypatch):
         assert conn.execute(
             "SELECT count(*) AS count FROM concept_reviews"
         ).fetchone()["count"] == 0
+
+
+def test_stage1_request_includes_full_interview_and_linked_source_context(monkeypatch):
+    data = seed_stage1()
+    with connection() as conn:
+        context_passage_id = conn.execute(
+            """
+            INSERT INTO source_passages
+                (project_id, interview_id, source_key, passage_text, sequence_no)
+            VALUES (%s, %s, 'I01-R0002', 'زمینه پیرامونی در همان مصاحبه', 2)
+            RETURNING id
+            """,
+            (data["project_id"], data["interview_id"]),
+        ).fetchone()["id"]
+        code_id = conn.execute(
+            """
+            INSERT INTO initial_codes (project_id, code_text, description)
+            VALUES (%s, 'context', 'کد اولیه پژوهشگر')
+            RETURNING id
+            """,
+            (data["project_id"],),
+        ).fetchone()["id"]
+        conn.execute(
+            """
+            INSERT INTO concept_code_links (project_id, concept_id, code_id)
+            VALUES (%s, %s, %s)
+            """,
+            (data["project_id"], data["concept_ids"][0], code_id),
+        )
+
+    batch = job_engine.claim_batch(db_factory, data["job_id"])
+    captured = {}
+
+    def mocked_chat(**kwargs):
+        captured.update(kwargs)
+        return {
+            "content": json.dumps({
+                "assessments": [
+                    audit_assessment(
+                        data["concept_ids"][0],
+                        data["passage_id"],
+                    ),
+                ],
+            }),
+            "metadata": {"finish_reason": "stop"},
+        }
+
+    monkeypatch.setattr(job_engine, "chat", mocked_chat)
+    result = job_engine.process_batch(db_factory, batch, "test-key")
+    assert result["success"]
+
+    request_data = json.loads(captured["messages"][1]["content"])
+    assert [item["id"] for item in request_data["original_interview"]] == [
+        str(data["passage_id"]),
+        str(context_passage_id),
+    ]
+    submitted_concept = request_data["concepts"][0]
+    assert submitted_concept["concept_text"] == "مفهوم اولیه"
+    assert submitted_concept["codes"][0]["id"] == str(code_id)
+    assert submitted_concept["evidence"][0]["passage_id"] == str(data["passage_id"])
+    assert submitted_concept["surrounding_context"][1]["passage_id"] == str(
+        context_passage_id
+    )
+
+
+def test_quota_failure_stops_queued_batches_without_provider_retries(monkeypatch):
+    data = seed_stage1()
+    with connection() as conn:
+        conn.execute(
+            """
+            UPDATE analysis_jobs SET total_batches=2 WHERE id=%s
+            """,
+            (data["job_id"],),
+        )
+        conn.execute(
+            """
+            INSERT INTO analysis_batches
+                (job_id, batch_index, status, input_payload, provider,
+                 model_name, prompt_version)
+            VALUES (%s, 2, 'queued', %s, 'groq', 'test-model', 'stage1-2.0')
+            """,
+            (
+                data["job_id"],
+                json.dumps({"concept_ids": [str(data["concept_ids"][0])]}),
+            ),
+        )
+    key = Fernet.generate_key()
+    encrypted = Fernet(key).encrypt(b"test-provider-key").decode()
+    with connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO ai_settings (id, provider, model, encrypted_api_key)
+            VALUES (1, 'groq', 'test-model', %s)
+            """,
+            (encrypted,),
+        )
+    monkeypatch.setenv("AI_ENCRYPTION_KEY", key.decode())
+    provider_calls = []
+
+    def quota_error(**kwargs):
+        provider_calls.append(kwargs)
+        raise ProviderError("quota")
+
+    monkeypatch.setattr(job_engine, "chat", quota_error)
+    job_engine.run_job(db_factory, data["job_id"])
+
+    with connection() as conn:
+        statuses = conn.execute(
+            """
+            SELECT status, error_message FROM analysis_batches
+            WHERE job_id=%s ORDER BY batch_index
+            """,
+            (data["job_id"],),
+        ).fetchall()
+        job_status = conn.execute(
+            "SELECT status FROM analysis_jobs WHERE id=%s",
+            (data["job_id"],),
+        ).fetchone()["status"]
+    assert len(provider_calls) == 1
+    assert [row["status"] for row in statuses] == ["failed", "failed"]
+    assert statuses[1]["error_message"] == "Provider quota is unavailable"
+    assert job_status == "failed"
+
+
+def test_active_job_endpoint_returns_existing_job_and_batch_progress(monkeypatch):
+    data = seed_stage1()
+    monkeypatch.setattr(main, "get_db", db_factory)
+
+    result = main.get_active_analysis_job(
+        data["project_id"],
+        data["stage_version_id"],
+    )
+
+    assert str(result["job"]["id"]) == str(data["job_id"])
+    assert result["job"]["status"] == "queued"
+    assert result["progress"]["queued"] == 1
+    assert result["batches"][0]["batch_index"] == 1
 
 
 def test_repeated_execution_preserves_researcher_decision(monkeypatch):
@@ -378,7 +550,7 @@ def test_repeated_execution_preserves_researcher_decision(monkeypatch):
         lambda **kwargs: {
             "content": json.dumps(
                 {"assessments": [
-                    assessment(data["concept_ids"][0], data["passage_id"])
+                    audit_assessment(data["concept_ids"][0], data["passage_id"])
                 ]}
             ),
             "metadata": {"finish_reason": "stop"},
@@ -431,7 +603,7 @@ def test_recovery_resumes_interrupted_job_without_duplicate_results(
         lambda **kwargs: {
             "content": json.dumps(
                 {"assessments": [
-                    assessment(data["concept_ids"][0], data["passage_id"])
+                    audit_assessment(data["concept_ids"][0], data["passage_id"])
                 ]}
             ),
             "metadata": {"finish_reason": "stop"},
@@ -545,7 +717,7 @@ def test_pause_resume_completes_running_provider(monkeypatch, terminal_status):
         return {
             "content": json.dumps(
                 {"assessments": [
-                    assessment(data["concept_ids"][0], data["passage_id"])
+                    audit_assessment(data["concept_ids"][0], data["passage_id"])
                 ]}
             ),
             "metadata": {"finish_reason": "stop"},
@@ -840,7 +1012,7 @@ def test_repeated_rate_limits_fail_at_max_attempts(monkeypatch):
     assert row["next_retry_at"] is None
 
 
-def test_stage2_real_postgres_persists_five_categories_and_proposal(monkeypatch):
+def test_stage2_real_postgres_persists_open_category_hierarchy(monkeypatch):
     data = seed_stage1()
     with connection() as conn:
         conn.execute(
@@ -856,14 +1028,24 @@ def test_stage2_real_postgres_persists_five_categories_and_proposal(monkeypatch)
             INSERT INTO concept_reviews
                 (project_id, stage_version_id, concept_id,
                  ai_assessment, ai_status, researcher_decision,
-                 approved_concept_text)
+                 approved_concept_text, ai_formulation_status,
+                 ai_paradigm_status, evidence_assessment,
+                 evidence_passage_id, evidence_quote,
+                 ai_formulation_reasoning, ai_paradigm_reasoning,
+                 formulation_decision, paradigm_decision,
+                 approved_paradigm_category)
             VALUES (%s, %s, %s, '{}'::jsonb, 'acceptable',
-                    'accepted_original', 'مفهوم تاییدشده مرحله 1')
+                    'accepted_original', 'مفهوم تاییدشده مرحله 1',
+                    'approved_unchanged', 'approved_unchanged',
+                    'sufficient', %s, 'عبارت شاهد دقیق',
+                    'صورت‌بندی دقیق است.', 'طبقه‌بندی دقیق است.',
+                    'approved_original', 'approved_original', 'context')
             """,
             (
                 data["project_id"],
                 data["stage_version_id"],
                 data["concept_ids"][0],
+                data["passage_id"],
             ),
         )
         stage2_version_id = conn.execute(
@@ -886,7 +1068,7 @@ def test_stage2_real_postgres_persists_five_categories_and_proposal(monkeypatch)
                  status, run_mode, provider, model_name, prompt_version,
                  total_batches)
             VALUES (%s, %s, 2, %s, 'queued', 'test',
-                    'groq', 'test-model', 'stage2-1.0', 1)
+                    'groq', 'test-model', 'stage2-2.0', 1)
             RETURNING id
             """,
             (
@@ -901,7 +1083,7 @@ def test_stage2_real_postgres_persists_five_categories_and_proposal(monkeypatch)
                 (job_id, batch_index, status, input_payload,
                  provider, model_name, prompt_version)
             VALUES (%s, 1, 'queued', %s,
-                    'groq', 'test-model', 'stage2-1.0')
+                    'groq', 'test-model', 'stage2-2.0')
             RETURNING id
             """,
             (
@@ -911,6 +1093,50 @@ def test_stage2_real_postgres_persists_five_categories_and_proposal(monkeypatch)
                 ]}),
             ),
         ).fetchone()["id"]
+        input_snapshot = {
+            "interview": {
+                "id": str(data["interview_id"]),
+                "interview_code": "I01",
+                "title": "Integration interview",
+            },
+            "stage1_version_id": str(data["stage_version_id"]),
+            "interview_text": "عبارت شاهد دقیق در متن مصاحبه",
+            "passages": [{
+                "id": str(data["passage_id"]),
+                "source_key": "I01-R0001",
+                "passage_text": "عبارت شاهد دقیق در متن مصاحبه",
+                "sequence_no": 1,
+            }],
+            "concepts": [{
+                "id": str(data["concept_ids"][0]),
+                "codes": [],
+                "evidence": [{
+                    "passage_id": str(data["passage_id"]),
+                    "passage_text": "عبارت شاهد دقیق در متن مصاحبه",
+                    "evidence_text": "عبارت شاهد دقیق",
+                }],
+            }],
+            "approved_code_ids": [],
+        }
+        conn.execute(
+            """
+            INSERT INTO stage2_analysis_input_snapshots
+                (analysis_job_id, project_id, stage1_version_id, interview_id,
+                 confirmed_by, source_concept_ids, source_code_ids,
+                 source_passage_ids, input_snapshot)
+            VALUES (%s, %s, %s, %s, 'integration-test', %s, '{}'::uuid[],
+                    %s, %s)
+            """,
+            (
+                job_id,
+                data["project_id"],
+                data["stage_version_id"],
+                data["interview_id"],
+                [str(data["concept_ids"][0])],
+                [str(data["passage_id"])],
+                Jsonb(input_snapshot),
+            ),
+        )
 
     batch = job_engine.claim_batch(db_factory, job_id)
     assert batch["stage_number"] == 2
@@ -941,7 +1167,7 @@ def test_stage2_real_postgres_persists_five_categories_and_proposal(monkeypatch)
         ).fetchone()
         categories = conn.execute(
             """
-            SELECT category_type
+            SELECT item_type, category_type
             FROM axial_coding_categories
             WHERE proposal_id=(
                 SELECT id FROM axial_coding_proposals
@@ -955,35 +1181,57 @@ def test_stage2_real_postgres_persists_five_categories_and_proposal(monkeypatch)
             (batch_id,),
         ).fetchone()
     assert proposal["central_phenomenon"] == "پدیده محوری پیشنهادی"
-    assert len(categories) == 5
+    assert len(categories) == 2
+    assert sum(item["item_type"] == "category" for item in categories) == 1
+    assert sum(item["item_type"] == "subcategory" for item in categories) == 1
+    assert next(item for item in categories if item["item_type"] == "category")[
+        "category_type"
+    ] == "context"
     assert batch_row["status"] == "completed"
 
 
 def stage2_response(concept_id, passage_id):
-    types = [
-        "causal_conditions",
-        "context",
-        "intervening_conditions",
-        "action_interaction",
-        "consequences",
-    ]
+    evidence = {
+        "concept_id": str(concept_id),
+        "passage_id": str(passage_id),
+        "evidence_quote": "عبارت شاهد دقیق",
+    }
     return {
         "central_phenomenon": "پدیده محوری پیشنهادی",
-        "categories": [
-            {
-                "category_type": category_type,
-                "proposed_text": f"مفهوم پیشنهادی برای {category_type}",
-                "source_concept_ids": [str(concept_id)],
-                "evidence_links": [{
-                    "concept_id": str(concept_id),
-                    "passage_id": str(passage_id),
-                    "evidence_quote": "عبارت شاهد دقیق",
-                }],
-                "ai_status": "acceptable",
-                "ai_assessment": {"confidence": 0.8},
-            }
-            for category_type in types
-        ],
+        "central_phenomenon_source_concept_ids": [str(concept_id)],
+        "central_phenomenon_evidence_links": [dict(evidence)],
+        "ai_status": "acceptable",
+        "ai_assessment": {"confidence": 0.8},
+        "items": [{
+            "item_key": "category-1",
+            "parent_key": None,
+            "item_type": "category",
+            "name": "مقوله پیشنهادی",
+            "description": "شرح مبتنی بر داده",
+            "abstraction_level": 0,
+            "category_type": "context",
+            "paradigm_ai_status": "acceptable",
+            "source_concept_ids": [str(concept_id)],
+            "source_code_ids": [],
+            "evidence_links": [dict(evidence)],
+            "ai_status": "acceptable",
+            "ai_assessment": {"confidence": 0.8},
+        }, {
+            "item_key": "subcategory-1",
+            "parent_key": "category-1",
+            "item_type": "subcategory",
+            "name": "زیرمقوله پیشنهادی",
+            "description": None,
+            "abstraction_level": 1,
+            "category_type": None,
+            "paradigm_ai_status": None,
+            "source_concept_ids": [str(concept_id)],
+            "source_code_ids": [],
+            "evidence_links": [dict(evidence)],
+            "ai_status": "acceptable",
+            "ai_assessment": {},
+        }],
+        "unassigned_inputs": [],
     }
 
 
@@ -1007,15 +1255,40 @@ def seed_stage2_api():
             INSERT INTO concept_reviews
                 (project_id, stage_version_id, concept_id,
                  ai_assessment, ai_status, researcher_decision,
-                 approved_concept_text)
+                 approved_concept_text, ai_formulation_status,
+                 ai_paradigm_status, evidence_assessment,
+                 evidence_passage_id, evidence_quote,
+                 ai_formulation_reasoning, ai_paradigm_reasoning,
+                 formulation_decision, paradigm_decision,
+                 approved_paradigm_category)
             VALUES (%s, %s, %s, '{}'::jsonb, 'acceptable',
-                    'accepted_original', 'مفهوم تاییدشده مرحله 1')
+                    'accepted_original', 'مفهوم تاییدشده مرحله 1',
+                    'approved_unchanged', 'approved_unchanged',
+                    'sufficient', %s, 'عبارت شاهد دقیق',
+                    'صورت‌بندی دقیق است.', 'طبقه‌بندی دقیق است.',
+                    'approved_original', 'approved_original', 'context')
             """,
             (
                 data["project_id"],
                 data["stage_version_id"],
                 data["concept_ids"][0],
+                data["passage_id"],
             ),
+        )
+        code_id = conn.execute(
+            """
+            INSERT INTO initial_codes (project_id, code_text, description)
+            VALUES (%s, 'کد اولیه پژوهشگر', 'توضیح کد')
+            RETURNING id
+            """,
+            (data["project_id"],),
+        ).fetchone()["id"]
+        conn.execute(
+            """
+            INSERT INTO concept_code_links (project_id, concept_id, code_id)
+            VALUES (%s, %s, %s)
+            """,
+            (data["project_id"], data["concept_ids"][0], code_id),
         )
         stage2_version_id = conn.execute(
             """
@@ -1042,22 +1315,33 @@ def seed_stage2_api():
             """
         )
     data["stage2_version_id"] = stage2_version_id
+    data["code_id"] = code_id
     return data
 
 
 def test_create_stage2_analysis_job_real_postgres(monkeypatch):
     data = seed_stage2_api()
     monkeypatch.setattr(main, "get_db", db_factory)
+    preview = main.get_stage2_input_preview(
+        data["project_id"],
+        data["stage2_version_id"],
+        data["interview_id"],
+    )
+    assert preview["concept_count"] == 1
+    assert preview["code_count"] == 1
+    assert preview["codes"][0]["id"] == str(data["code_id"])
     result = main.create_analysis_job(
         data["project_id"],
         main.Stage1JobCreate(
             stage_version_id=data["stage2_version_id"],
             interview_id=data["interview_id"],
             batch_size=10,
+            approved_code_ids=[data["code_id"]],
         ),
     )
     assert result["stage_number"] == 2
     assert result["concept_count"] == 1
+    assert result["code_count"] == 1
     with connection() as conn:
         job = conn.execute(
             """
@@ -1075,9 +1359,156 @@ def test_create_stage2_analysis_job_real_postgres(monkeypatch):
             """,
             (result["job_id"],),
         ).fetchone()["count"]
+        snapshot = conn.execute(
+            """
+            SELECT source_code_ids, input_snapshot
+            FROM stage2_analysis_input_snapshots
+            WHERE analysis_job_id=%s
+            """,
+            (result["job_id"],),
+        ).fetchone()
     assert job["stage_number"] == 2
-    assert job["prompt_version"] == "stage2-1.0"
+    assert job["prompt_version"] == "stage2-2.0"
     assert batch_count == 1
+    assert [str(code_id) for code_id in snapshot["source_code_ids"]] == [
+        str(data["code_id"])
+    ]
+    assert snapshot["input_snapshot"]["interview_text"] == (
+        "[I01-R0001] عبارت شاهد دقیق در متن مصاحبه"
+    )
+    assert snapshot["input_snapshot"]["concepts"][0]["codes"][0]["id"] == (
+        str(data["code_id"])
+    )
+
+
+def test_stage2_handoff_excludes_rejected_and_unresolved_independent_decisions():
+    data = seed_stage1(concept_count=4)
+    with connection() as conn:
+        conn.execute(
+            "UPDATE stage_versions SET scope_key=%s WHERE id=%s",
+            (f"interview:{data['interview_id']}", data["stage_version_id"]),
+        )
+        review_specs = [
+            (
+                data["concept_ids"][0],
+                "approved_original",
+                "approved_original",
+                "فرم نهایی تأییدشده",
+                "context",
+            ),
+            (
+                data["concept_ids"][1],
+                "rejected_suggestion",
+                "approved_original",
+                "فرم اصلی حفظ‌شده",
+                "consequences",
+            ),
+            (
+                data["concept_ids"][2],
+                "approved_original",
+                "researcher_review_required",
+                "فرم تأییدشده ولی پارادایم حل‌نشده",
+                None,
+            ),
+        ]
+        for concept_id, formulation_decision, paradigm_decision, final_text, final_category in review_specs:
+            conn.execute(
+                """
+                INSERT INTO concept_reviews
+                    (project_id, stage_version_id, concept_id,
+                     ai_assessment, ai_status, ai_formulation_status,
+                     ai_formulation_reasoning, ai_paradigm_status,
+                     ai_paradigm_reasoning, evidence_assessment,
+                     evidence_passage_id, evidence_quote,
+                     formulation_decision, paradigm_decision,
+                     approved_concept_text, approved_paradigm_category)
+                VALUES (%s,%s,%s,'{}'::jsonb,'acceptable',
+                        'approved_unchanged','صورت‌بندی دقیق است.',
+                        'approved_unchanged','طبقه‌بندی دقیق است.',
+                        'sufficient',%s,'عبارت شاهد دقیق',
+                        %s,%s,%s,%s)
+                """,
+                (
+                    data["project_id"],
+                    data["stage_version_id"],
+                    concept_id,
+                    data["passage_id"],
+                    formulation_decision,
+                    paradigm_decision,
+                    final_text,
+                    final_category,
+                ),
+            )
+        conn.execute(
+            """
+            INSERT INTO concept_reviews
+                (project_id, stage_version_id, concept_id,
+                 ai_assessment, ai_status, ai_formulation_status,
+                 ai_paradigm_status, evidence_assessment,
+                 evidence_passage_id, evidence_quote,
+                 formulation_decision, paradigm_decision,
+                 approved_concept_text, approved_paradigm_category)
+            VALUES (%s,%s,%s,'{}'::jsonb,'acceptable',
+                    'approved_unchanged','approved_unchanged',
+                    'sufficient',%s,'عبارت شاهد دقیق',
+                    'approved_original','approved_original',
+                    'مفهوم فاقد دلیل ارزیابی','context')
+            """,
+            (
+                data["project_id"],
+                data["stage_version_id"],
+                data["concept_ids"][3],
+                data["passage_id"],
+            ),
+        )
+
+    with connection() as conn:
+        handoff = job_engine.load_stage2_concepts(
+            conn,
+            data["project_id"],
+            data["interview_id"],
+            data["stage_version_id"],
+        )
+
+    assert len(handoff) == 2
+    assert str(handoff[0]["id"]) == str(data["concept_ids"][0])
+    assert handoff[0]["concept_text"] == "فرم نهایی تأییدشده"
+    assert handoff[0]["paradigm_category"] == "context"
+    assert str(handoff[0]["interview_id"]) == str(data["interview_id"])
+    assert str(handoff[0]["evidence"][0]["passage_id"]) == str(data["passage_id"])
+    handed_off_texts = {item["concept_text"] for item in handoff}
+    assert "فرم اصلی حفظ‌شده" in handed_off_texts
+    assert "پیشنهاد هوش مصنوعی ردشده" not in handed_off_texts
+    assert all(
+        str(item["id"]) != str(data["concept_ids"][2])
+        for item in handoff
+    )
+    assert all(
+        str(item["id"]) != str(data["concept_ids"][3])
+        for item in handoff
+    )
+
+
+def test_stage1_reviews_returns_concepts_without_review_records_as_pending(monkeypatch):
+    data = seed_stage1(concept_count=3)
+    monkeypatch.setattr(main, "get_db", db_factory)
+
+    reviews = main.get_concept_reviews(
+        data["project_id"],
+        data["stage_version_id"],
+    )
+
+    assert len(reviews) == 3
+    assert {str(review["concept_id"]) for review in reviews} == {
+        str(concept_id) for concept_id in data["concept_ids"]
+    }
+    assert all(review["review_id"] is None for review in reviews)
+    assert all(review["ai_status"] == "pending" for review in reviews)
+    assert all(review["formulation_decision"] == "pending" for review in reviews)
+    assert all(
+        review["evidence"][0]["passage_id"] == str(data["passage_id"])
+        for review in reviews
+    )
 
 
 def test_stage2_create_rejects_unapproved_stage1_concepts(monkeypatch):
@@ -1098,7 +1529,7 @@ def test_stage2_create_rejects_unapproved_stage1_concepts(monkeypatch):
             ),
         )
         conn.execute(
-            "UPDATE stage_versions SET status='approved', scope_key=%s WHERE id=%s",
+            "UPDATE stage_versions SET status='draft', scope_key=%s WHERE id=%s",
             (f"interview:{data['interview_id']}", data["stage_version_id"]),
         )
         stage2_version_id = conn.execute(
@@ -1193,6 +1624,9 @@ def test_stage2_retrieve_and_decide_proposal(monkeypatch):
     )
     assert result["central_phenomenon"] == "پدیده محوری"
     assert len(result["categories"]) == 5
+    assert result["summary"]["category_count"] == 5
+    assert result["summary"]["pending_item_decisions"] == 5
+    assert result["summary"]["unassigned_count"] == 0
 
     accepted = main.decide_axial_proposal(
         data["project_id"],
@@ -1240,6 +1674,202 @@ def test_stage2_category_accept_reject_and_approved_lock(monkeypatch):
             main.AxialCategoryDecision(decision="modified", approved_text="تغییر"),
         )
     assert exc.value.status_code == 409
+
+
+def test_stage1_confirm_and_edit_persist_separate_final_values(monkeypatch):
+    data = seed_stage1(concept_count=2)
+    monkeypatch.setattr(main, "get_db", db_factory)
+    with connection() as conn:
+        conn.execute(
+            "UPDATE stage_versions SET status='draft', scope_key=%s WHERE id=%s",
+            (f"interview:{data['interview_id']}", data["stage_version_id"]),
+        )
+        code_id = conn.execute(
+            """
+            INSERT INTO initial_codes (project_id, code_text, description)
+            VALUES (%s, 'context', 'existing code')
+            RETURNING id
+            """,
+            (data["project_id"],),
+        ).fetchone()["id"]
+        review_ids = []
+        for index, concept_id in enumerate(data["concept_ids"]):
+            conn.execute(
+                """
+                INSERT INTO concept_code_links (project_id, concept_id, code_id)
+                VALUES (%s, %s, %s)
+                """,
+                (data["project_id"], concept_id, code_id),
+            )
+            review_id = conn.execute(
+                """
+                INSERT INTO concept_reviews
+                    (project_id, stage_version_id, concept_id,
+                     ai_assessment, ai_status,
+                     ai_formulation_status, ai_formulation_suggestion,
+                     ai_formulation_reasoning,
+                     ai_paradigm_status, ai_paradigm_suggestion,
+                     ai_paradigm_reasoning,
+                     evidence_assessment, evidence_passage_id, evidence_quote,
+                     original_paradigm_categories)
+                VALUES (%s,%s,%s,'{}'::jsonb,'acceptable',
+                        %s,%s,'صورت‌بندی دقیق',
+                        %s,%s,'طبقه‌بندی دقیق',
+                        'sufficient',%s,'عبارت شاهد دقیق',
+                        %s::jsonb)
+                RETURNING id
+                """,
+                (
+                    data["project_id"],
+                    data["stage_version_id"],
+                    concept_id,
+                    "approved_unchanged" if index == 0 else "needs_revision",
+                    None if index == 0 else "صورت‌بندی ویرایش‌شده",
+                    "approved_unchanged" if index == 0 else "needs_revision",
+                    None if index == 0 else "consequences",
+                    data["passage_id"],
+                    Jsonb([{"id": str(code_id), "category": "context"}]),
+                ),
+            ).fetchone()["id"]
+            review_ids.append(review_id)
+
+    confirmed = main.decide_concept_review(
+        data["project_id"],
+        review_ids[0],
+        main.ConceptReviewDecision(decision="confirmed"),
+    )
+    assert confirmed["approved_concept_text"] is not None
+    assert confirmed["approved_paradigm_category"] == "context"
+
+    edited = main.decide_concept_review(
+        data["project_id"],
+        review_ids[1],
+        main.ConceptReviewDecision(
+            decision="edited",
+            approved_concept_text="صورت‌بندی نهایی پژوهشگر",
+            approved_paradigm_category="consequences",
+            researcher="integration-researcher",
+        ),
+    )
+    assert edited["approved_concept_text"] == "صورت‌بندی نهایی پژوهشگر"
+    assert edited["approved_paradigm_category"] == "consequences"
+
+    with connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, formulation_decision, paradigm_decision,
+                   approved_concept_text, approved_paradigm_category,
+                   formulation_reviewed_at, paradigm_reviewed_at
+            FROM concept_reviews
+            WHERE id=ANY(%s)
+            """,
+            ([str(review_id) for review_id in review_ids],),
+        ).fetchall()
+        events = conn.execute(
+            """
+            SELECT concept_review_id, assessment_type, decision, decision_snapshot
+            FROM concept_review_events
+            WHERE concept_review_id=ANY(%s)
+            """,
+            ([str(review_id) for review_id in review_ids],),
+        ).fetchall()
+
+    rows_by_id = {str(row["id"]): row for row in rows}
+    confirmed_row = rows_by_id[str(review_ids[0])]
+    edited_row = rows_by_id[str(review_ids[1])]
+    assert confirmed_row["formulation_decision"] == "approved_original"
+    assert confirmed_row["paradigm_decision"] == "approved_original"
+    assert edited_row["formulation_decision"] == "modified"
+    assert edited_row["paradigm_decision"] == "modified"
+    assert edited_row["approved_concept_text"] == "صورت‌بندی نهایی پژوهشگر"
+    assert edited_row["approved_paradigm_category"] == "consequences"
+    assert confirmed_row["formulation_reviewed_at"] is not None
+    assert confirmed_row["paradigm_reviewed_at"] is not None
+    edited_events = [
+        event for event in events
+        if str(event["concept_review_id"]) == str(review_ids[1])
+    ]
+    assert len(edited_events) == 2
+    assert all(
+        event["decision_snapshot"]["researcher_action"] == "edited"
+        for event in edited_events
+    )
+    assert all(row["formulation_reviewed_at"] is not None for row in rows)
+    assert all(row["paradigm_reviewed_at"] is not None for row in rows)
+    assert {event["assessment_type"] for event in events} == {
+        "formulation",
+        "paradigm",
+    }
+
+
+def test_stage2_item_text_and_paradigm_decisions_are_independent(monkeypatch):
+    data = seed_stage2_decisions()
+    monkeypatch.setattr(main, "get_db", db_factory)
+    item_id = data["category_ids"]["causal_conditions"]
+
+    classification = main.decide_axial_paradigm_classification(
+        data["project_id"],
+        item_id,
+        main.AxialParadigmDecision(
+            decision="modified",
+            approved_category_type="context",
+            comment="طبقه‌بندی با شواهد اصلاح شد.",
+        ),
+    )
+    assert classification["decision"] == "modified"
+    assert classification["approved_category_type"] == "context"
+
+    with connection() as conn:
+        row = conn.execute(
+            """
+            SELECT researcher_decision, paradigm_decision,
+                   researcher_comment, paradigm_researcher_comment
+            FROM axial_coding_categories
+            WHERE id=%s
+            """,
+            (item_id,),
+        ).fetchone()
+    assert row["researcher_decision"] == "pending"
+    assert row["paradigm_decision"] == "modified"
+    assert row["researcher_comment"] is None
+    assert row["paradigm_researcher_comment"] == "طبقه‌بندی با شواهد اصلاح شد."
+
+    main.decide_axial_category(
+        data["project_id"],
+        item_id,
+        main.AxialCategoryDecision(
+            decision="modified",
+            approved_text="صورت‌بندی ویرایش‌شده",
+            comment="متن مستقل اصلاح شد.",
+        ),
+    )
+    with connection() as conn:
+        row = conn.execute(
+            """
+            SELECT researcher_decision, paradigm_decision,
+                   researcher_comment, paradigm_researcher_comment
+            FROM axial_coding_categories
+            WHERE id=%s
+            """,
+            (item_id,),
+        ).fetchone()
+        history_count = conn.execute(
+            """
+            SELECT COUNT(*) AS total
+            FROM research_audit_log
+            WHERE entity_id=%s
+              AND action IN (
+                  'paradigm_classification_decision',
+                  'item_text_decision'
+              )
+            """,
+            (str(item_id),),
+        ).fetchone()["total"]
+    assert row["researcher_decision"] == "modified"
+    assert row["paradigm_decision"] == "modified"
+    assert row["researcher_comment"] == "متن مستقل اصلاح شد."
+    assert row["paradigm_researcher_comment"] == "طبقه‌بندی با شواهد اصلاح شد."
+    assert history_count == 2
 
 
 def seed_phase3_repository(project_code="stage1-integration", with_second_project=False):
