@@ -2,11 +2,12 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-COPY requirements.txt .
+COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app ./app
-COPY dry_run_import.py ./dry_run_import.py
+COPY backend/app ./app
+COPY backend/dry_run_import.py ./dry_run_import.py
+COPY prompts ./prompts
 
 EXPOSE 8000
 

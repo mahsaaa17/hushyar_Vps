@@ -20,6 +20,10 @@ import {
   stage5Api,
   stagesApi,
 } from '../api/client'
+import {
+  toParadigmPersian,
+  toParadigmStandard,
+} from '../constants/paradigm'
 import type {
   AnalysisJobResponse,
   AxialProposal,
@@ -28,9 +32,14 @@ import type {
   Interview,
   MergeProposal,
   ParadigmRepositoryItem,
+  Stage1ReviewBundle,
+  Stage1ReviewResult,
   Stage2InputPreview,
   StageVersion,
   TheoreticalModel,
+  Stage1ReviewBundles,
+  Stage1ManualPreview,
+  Stage1ManualResults,
 } from '../types/project'
 
 const STAGE_TITLES: Record<number, string> = {
@@ -39,6 +48,14 @@ const STAGE_TITLES: Record<number, string> = {
   3: 'مخازن پارادایمی',
   4: 'توسعه مقوله‌ها و زیرمقوله‌ها',
   5: 'یکپارچه‌سازی نظری و مدل نهایی',
+}
+
+const MANUAL_REVIEW_STATUS_LABELS: Record<string, string> = {
+  unchanged: 'بدون تغییر',
+  suggested: 'پیشنهاد اصلاح',
+  unsure: 'نامطمئن؛ نیازمند بررسی',
+  not_reviewed: 'در انتظار ارزیابی',
+  needs_review: 'نیازمند بازبینی',
 }
 
 type StageContentProps = {
@@ -1043,6 +1060,51 @@ function EmptyStageState({ text }: { text: string }) {
   )
 }
 
+function manualResultCodeStatus(result: Stage1ReviewResult) {
+  if (
+    result.is_unknown ||
+    ['not_reviewed', 'needs_review', 'unsure'].includes(result.model_status)
+  ) {
+    return 'نیازمند بررسی'
+  }
+  const originalCode = toParadigmStandard(result.original_paradigm_category)
+  const proposedCode = toParadigmStandard(result.proposed_paradigm_category)
+  if (originalCode === 'UNKNOWN' || proposedCode === 'UNKNOWN') {
+    return 'نیازمند بررسی'
+  }
+  return originalCode === proposedCode ? 'تأیید' : 'نیازمند اصلاح'
+}
+
+async function copyTextToClipboard(text: string) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return
+    } catch {
+      // Fall back to the selection-based copy path when clipboard permissions are unavailable.
+    }
+  }
+
+  if (typeof document.execCommand !== 'function') {
+    throw new Error('مرورگر اجازه کپی خودکار را نمی‌دهد.')
+  }
+  const textArea = document.createElement('textarea')
+  textArea.value = text
+  textArea.setAttribute('readonly', '')
+  textArea.style.position = 'fixed'
+  textArea.style.opacity = '0'
+  document.body.appendChild(textArea)
+  let copied = false
+  try {
+    textArea.focus()
+    textArea.select()
+    copied = document.execCommand('copy')
+  } finally {
+    textArea.remove()
+  }
+  if (!copied) throw new Error('مرورگر نتوانست متن را کپی کند.')
+}
+
 export default function StageWorkspacePage() {
   const { projectId = '', stageNumber = '1' } = useParams()
   const stage = Number(stageNumber)
@@ -1062,6 +1124,23 @@ export default function StageWorkspacePage() {
   const [categories, setCategories] = useState<CategoryDevelopmentItem[]>([])
   const [merges, setMerges] = useState<MergeProposal[]>([])
   const [models, setModels] = useState<TheoreticalModel[]>([])
+  const [stage1Mode, setStage1Mode] = useState<'manual' | 'ai'>('manual')
+  const [stage1Bundles, setStage1Bundles] =
+    useState<Stage1ReviewBundles | null>(null)
+  const [copiedPromptId, setCopiedPromptId] = useState('')
+  const [reopenedManualBundleId, setReopenedManualBundleId] = useState('')
+  const [savedManualBundleIds, setSavedManualBundleIds] = useState<string[]>([])
+  const [manualPasteTexts, setManualPasteTexts] =
+    useState<Record<string, string>>({})
+  const [manualPreviews, setManualPreviews] =
+    useState<Record<string, Stage1ManualPreview>>({})
+  const [manualResults, setManualResults] =
+    useState<Stage1ManualResults | null>(null)
+  const [manualEditingId, setManualEditingId] = useState('')
+  const [manualEditText, setManualEditText] = useState('')
+  const [manualEditCode, setManualEditCode] = useState('')
+  const [manualReplacementCounts, setManualReplacementCounts] =
+    useState<Record<string, number>>({})
   const [jobId, setJobId] = useState('')
   const [jobStatus, setJobStatus] = useState('')
   const [jobProgress, setJobProgress] = useState<AnalysisJobResponse['progress'] | null>(null)
@@ -1069,6 +1148,43 @@ export default function StageWorkspacePage() {
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const copyPrompt = async (prompt: string, bundleId: string) => {
+    try {
+      await copyTextToClipboard(prompt)
+      setCopiedPromptId(bundleId)
+      setError(null)
+    } catch (copyError) {
+      setCopiedPromptId('')
+      setError(
+        copyError instanceof Error
+          ? `کپی پرامپت ممکن نبود: ${copyError.message}`
+          : 'کپی پرامپت ممکن نبود.',
+      )
+    }
+  }
+  const isManualBundleSaved = (bundle: Stage1ReviewBundle) =>
+    savedManualBundleIds.includes(bundle.id) ||
+    (bundle.concept_numbers.length > 0 &&
+      bundle.concept_numbers.every((number) =>
+        manualResults?.results.some(
+          (result) =>
+            result.bundle_id === bundle.id &&
+            result.concept_number === number,
+        ),
+      ))
+  const manualReviewLocked = manualResults?.lock?.status === 'locked'
+  const reopenedManualBundleIndex =
+    stage1Bundles?.bundles.findIndex(
+      (bundle) => bundle.id === reopenedManualBundleId,
+    ) ?? -1
+  const activeManualBundleIndex =
+    reopenedManualBundleIndex >= 0
+      ? reopenedManualBundleIndex
+      : stage1Bundles?.bundles.findIndex((bundle) => !isManualBundleSaved(bundle)) ?? -1
+  const activeManualBundle =
+    activeManualBundleIndex >= 0
+      ? stage1Bundles?.bundles[activeManualBundleIndex]
+      : undefined
   const jobStatusLabels: Record<string, string> = {
     queued: 'در صف',
     running: 'در حال اجرا',
@@ -1142,6 +1258,9 @@ export default function StageWorkspacePage() {
         (version) => version.id === selectedVersionId,
       ) || versionResult[0]
       if (activeVersion) {
+        if (stage === 1) {
+          setStage1Mode(activeVersion.execution_mode === 'ai' ? 'ai' : 'manual')
+        }
         await loadStageContent(projectId, stage, activeVersion.id)
       }
     } catch (loadError) {
@@ -1158,6 +1277,25 @@ export default function StageWorkspacePage() {
   ) => {
     if (stageNumber === 1) {
       setReviews(await stage1Api.reviews(projectIdValue, versionId))
+      try {
+        setStage1Bundles(
+          await stage1Api.createReviewBundles(projectIdValue, versionId),
+        )
+      } catch (bundleError) {
+        setStage1Bundles(null)
+        setError(
+          bundleError instanceof Error
+            ? bundleError.message
+            : 'ساخت بسته‌های بازبینی ممکن نبود.',
+        )
+      }
+      try {
+        setManualResults(
+          await stage1Api.manualResults(projectIdValue, versionId),
+        )
+      } catch {
+        setManualResults(null)
+      }
     }
     if (stageNumber === 2) {
       try {
@@ -1250,6 +1388,7 @@ export default function StageWorkspacePage() {
         input_version_ids: [],
         output_data: {},
         created_by: 'researcher',
+        ...(stage === 1 ? { execution_mode: stage1Mode } : {}),
       }
       await stagesApi.createVersion(projectId, stage, payload)
       await loadVersionsForInterview(selectedInterviewId, '')
@@ -1313,6 +1452,7 @@ export default function StageWorkspacePage() {
             input_version_ids: [],
             output_data: {},
             created_by: 'researcher',
+            execution_mode: 'ai',
           }))
         stageVersionId = version.id
         setVersions(
@@ -1520,6 +1660,124 @@ export default function StageWorkspacePage() {
             </h1>
           </div>
           <div className="flex flex-wrap gap-2">
+            {stage === 1 ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void (async () => {
+                    if (!selectedInterviewId) {
+                      setError('ابتدا یک مصاحبه را انتخاب کنید.')
+                      return
+                    }
+                    setBusy(true)
+                    setError(null)
+                    try {
+                      const scopeKey = `interview:${selectedInterviewId}`
+                      let scopedVersions = await stagesApi.versions(
+                        projectId,
+                        1,
+                        scopeKey,
+                      )
+                      let manualVersion = scopedVersions.find(
+                        (version) =>
+                          version.execution_mode === 'manual' &&
+                          (version.status === 'draft' || version.status === 'under_review'),
+                      )
+                      if (!manualVersion) {
+                        manualVersion = await stagesApi.createVersion(
+                          projectId,
+                          1,
+                          {
+                            scope_key: scopeKey,
+                            input_version_ids: [],
+                            output_data: {},
+                            created_by: 'researcher',
+                            execution_mode: 'manual',
+                          },
+                        )
+                        scopedVersions = [manualVersion, ...scopedVersions]
+                      }
+                      setVersions(scopedVersions)
+                      setSelectedVersionId(manualVersion.id)
+                      setStage1Mode('manual')
+                      setSavedManualBundleIds([])
+                      const bundles = await stage1Api.createReviewBundles(
+                        projectId,
+                        manualVersion.id,
+                      )
+                      setStage1Bundles(bundles)
+                      await loadStageContent(projectId, 1, manualVersion.id)
+                    } catch (manualError) {
+                      setError(
+                        manualError instanceof Error
+                          ? manualError.message
+                          : 'آماده‌سازی بازبینی دستی ممکن نبود.',
+                      )
+                    } finally {
+                      setBusy(false)
+                    }
+                  })()}
+                  disabled={busy}
+                  className={`rounded-xl border px-4 py-2.5 text-sm font-semibold ${
+                    stage1Mode === 'manual'
+                      ? 'border-brand-700 bg-brand-50 text-brand-800'
+                      : 'border-slate-300 bg-white text-slate-700'
+                  }`}
+                >
+                  اجرای مرحله به صورت دستی
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStage1Mode('ai')
+                    void (async () => {
+                      setBusy(true)
+                      setError(null)
+                      try {
+                        const started = await createAndRunJob()
+                        if (!started) return
+                        const scopedVersions = await stagesApi.versions(
+                          projectId,
+                          1,
+                          `interview:${selectedInterviewId}`,
+                        )
+                        const aiVersion =
+                          scopedVersions.find(
+                            (version) =>
+                              version.status === 'draft' ||
+                              version.status === 'under_review',
+                          ) || scopedVersions[0]
+                        if (!aiVersion) return
+                        setStage1Bundles(
+                          await stage1Api.createReviewBundles(
+                            projectId,
+                            aiVersion.id,
+                          ),
+                        )
+                      } catch (bundleError) {
+                        setError(
+                          bundleError instanceof Error
+                            ? bundleError.message
+                            : 'آماده‌سازی بسته‌های بازبینی ممکن نبود',
+                        )
+                      } finally {
+                        setBusy(false)
+                      }
+                    })()
+                  }}
+                  disabled={
+                    busy ||
+                    ['queued', 'running', 'paused'].includes(jobStatus) ||
+                    !selectedInterviewId
+                  }
+                  className="inline-flex items-center gap-2 rounded-xl bg-brand-700 px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50"
+                >
+                  {busy ? <LoaderCircle size={17} className="animate-spin" /> : <Play size={17} />}
+                  اجرا با API هوش مصنوعی
+                </button>
+              </>
+            ) : (
+              <>
             <button
               type="button"
               onClick={() => void createVersion()}
@@ -1543,6 +1801,8 @@ export default function StageWorkspacePage() {
                 ? 'پردازش موجود'
                 : 'شروع تحلیل'}
             </button>
+              </>
+            )}
           </div>
         </div>
 
@@ -1561,6 +1821,8 @@ export default function StageWorkspacePage() {
                 const interviewId = event.target.value
                 setSelectedInterviewId(interviewId)
                 setSelectedVersionId('')
+                setSavedManualBundleIds([])
+                setManualResults(null)
                 setStage2InputPreview(null)
                 setStage2PreflightOpen(false)
                 setError(null)
@@ -1597,6 +1859,18 @@ export default function StageWorkspacePage() {
               value={selectedVersionId}
               onChange={(event) => {
                 setSelectedVersionId(event.target.value)
+                if (stage === 1) {
+                  setSavedManualBundleIds([])
+                  setReopenedManualBundleId('')
+                  setManualResults(null)
+                  const selected = versions.find(
+                    (version) => version.id === event.target.value,
+                  )
+                  setStage1Mode(
+                    selected?.execution_mode === 'ai' ? 'ai' : 'manual',
+                  )
+                  setStage1Bundles(null)
+                }
                 setStage2InputPreview(null)
                 setStage2PreflightOpen(false)
               }}
@@ -1750,28 +2024,599 @@ export default function StageWorkspacePage() {
           </div>
         ) : null}
 
+        {stage === 1 && stage1Mode === 'manual' ? (
+          <section className="mt-5 space-y-4">
+            <div className="rounded-2xl border border-brand-200 bg-white p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-bold text-slate-950">
+                    پرامپت بازبینی هوش مصنوعی
+                  </h2>
+                  {activeManualBundle ? (
+                    <p className="mt-1 text-sm text-slate-600">
+                      بسته {activeManualBundleIndex + 1} از {stage1Bundles?.bundles.length}
+                      {' · '}مفاهیم:{' '}
+                      {activeManualBundle.concept_numbers.join('، ') || 'ندارد'}
+                      {' · '}نسخه پرامپت {stage1Bundles?.prompt_version}
+                    </p>
+                  ) : (
+                    <p className="mt-2 text-sm text-emerald-700">
+                      {stage1Bundles?.bundles.length
+                        ? 'خروجی همه بسته‌ها ذخیره شده است.'
+                        : 'بسته‌ای ساخته نشد؛ علت ممکن است نبود مفهومی مرتبط در دیتابیس باشد.'}
+                    </p>
+                  )}
+                </div>
+                {activeManualBundle ? (
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void copyPrompt(activeManualBundle.complete_prompt, activeManualBundle.id)
+                      }}
+                      className="rounded-lg border border-brand-300 bg-brand-50 px-3 py-2 text-sm font-bold text-brand-800"
+                    >
+                      {copiedPromptId === activeManualBundle.id
+                        ? 'کپی شد'
+                        : 'کپی پرامپت کامل'}
+                    </button>
+                    {activeManualBundle.id === reopenedManualBundleId ? (
+                      <button
+                        type="button"
+                        onClick={() => setReopenedManualBundleId('')}
+                        className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                      >
+                        بستن بسته
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+              {activeManualBundle ? (
+                <pre
+                  dir="auto"
+                  className="mt-4 max-h-96 overflow-auto whitespace-pre-wrap rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs leading-6"
+                >
+                  {activeManualBundle.complete_prompt}
+                </pre>
+              ) : null}
+              {stage1Bundles?.bundles.some(isManualBundleSaved) ? (
+                <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-200 pt-3">
+                  <span className="text-sm text-slate-600">
+                    برای اصلاح خروجی ثبت‌شده، بسته را دوباره باز کنید:
+                  </span>
+                  {stage1Bundles.bundles
+                    .filter(isManualBundleSaved)
+                    .map((bundle) => (
+                      <button
+                        key={bundle.id}
+                        type="button"
+                        disabled={manualReviewLocked}
+                        onClick={() => {
+                          setReopenedManualBundleId(bundle.id)
+                          setManualPasteTexts((values) => ({
+                            ...values,
+                            [bundle.id]: '',
+                          }))
+                          setManualPreviews((previews) => {
+                            const next = { ...previews }
+                            delete next[bundle.id]
+                            return next
+                          })
+                        }}
+                        className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm font-bold text-amber-900 disabled:opacity-50"
+                      >
+                        بازگشایی بسته {bundle.bundle_index} برای اصلاح
+                      </button>
+                    ))}
+                </div>
+              ) : null}
+            </div>
+            <section className="rounded-2xl border border-slate-200 bg-white p-5">
+              <h2 className="text-lg font-bold text-slate-950">
+                دریافت خروجی متن‌محور هوش مصنوعی
+              </h2>
+              <p className="mt-1 text-sm leading-6 text-slate-600">
+                خروجی بستهٔ جاری را پردازش و ثبت کنید؛ پس از ثبت، بسته بسته می‌شود. برای اصلاح خروجی ذخیره‌شده، همان بسته را از بخش بالا باز کنید.
+              </p>
+              {activeManualBundle ? (() => {
+                const bundle = activeManualBundle
+                const bundleNumber = activeManualBundleIndex + 1
+                const pasteText = manualPasteTexts[bundle.id] || ''
+                const preview = manualPreviews[bundle.id]
+                const replacementCount = manualReplacementCounts[bundle.id] || 0
+                const report = preview?.validation_report as {
+                  missing_numbers?: number[]
+                  fabricated_numbers?: number[]
+                  invalid_values?: Array<{ number: number; reason: string }>
+                  probable_incomplete?: boolean
+                } | undefined
+
+                const markBundleSaved = () => {
+                  setSavedManualBundleIds((ids) =>
+                    ids.includes(bundle.id) ? ids : [...ids, bundle.id],
+                  )
+                  setManualPreviews((previews) => {
+                    const next = { ...previews }
+                    delete next[bundle.id]
+                    return next
+                  })
+                  setManualPasteTexts((values) => {
+                    const next = { ...values }
+                    delete next[bundle.id]
+                    return next
+                  })
+                  setReopenedManualBundleId((current) =>
+                    current === bundle.id ? '' : current,
+                  )
+                }
+
+                return (
+                  <article
+                    key={bundle.id}
+                    className="mt-4 rounded-xl border border-slate-200 p-4"
+                  >
+                    <h3 className="font-bold text-slate-950">
+                      خروجی پرامپت {bundleNumber}
+                    </h3>
+                    <p className="mt-1 text-xs text-slate-500">
+                      مفاهیم: {bundle.concept_numbers.join('، ') || 'ندارد'}
+                    </p>
+                    <textarea
+                      aria-label={`خروجی پرامپت ${bundleNumber}`}
+                      value={pasteText}
+                      onChange={(event) => {
+                        setManualPasteTexts((values) => ({
+                          ...values,
+                          [bundle.id]: event.target.value,
+                        }))
+                        setManualPreviews((previews) => {
+                          const next = { ...previews }
+                          delete next[bundle.id]
+                          return next
+                        })
+                        setManualReplacementCounts((counts) => ({
+                          ...counts,
+                          [bundle.id]: 0,
+                        }))
+                      }}
+                      rows={10}
+                      className="mt-3 w-full rounded-xl border border-slate-300 p-3 font-mono text-sm"
+                      placeholder="خروجی این بسته را اینجا وارد کنید..."
+                    />
+                    <button
+                      type="button"
+                      disabled={
+                        !selectedVersionId ||
+                        !selectedInterviewId ||
+                        !pasteText.trim() ||
+                        busy
+                      }
+                      onClick={() => void (async () => {
+                        setBusy(true)
+                        setError(null)
+                        try {
+                          const nextPreview = await stage1Api.saveManualPaste(
+                            projectId,
+                            selectedVersionId,
+                            {
+                              interview_id: selectedInterviewId,
+                              raw_text: pasteText,
+                              attempt_no: 1,
+                              bundle_id: bundle.id,
+                              bundle_index: bundle.bundle_index,
+                              prompt_version: stage1Bundles?.prompt_version,
+                            },
+                          )
+                          setManualPreviews((previews) => ({
+                            ...previews,
+                            [bundle.id]: nextPreview,
+                          }))
+                          setManualReplacementCounts((counts) => ({
+                            ...counts,
+                            [bundle.id]: 0,
+                          }))
+                        } catch (pasteError) {
+                          setError(pasteError instanceof Error ? pasteError.message : 'پاسخ مدل پردازش نشد.')
+                        } finally {
+                          setBusy(false)
+                        }
+                      })()}
+                      className="mt-3 rounded-xl bg-brand-700 px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50"
+                    >
+                      پردازش خروجی پرامپت {bundleNumber}
+                    </button>
+
+                    {preview ? (
+                      <div className="mt-4 rounded-xl border border-violet-200 bg-violet-50/30 p-4">
+                        <p className="text-xs text-slate-600">
+                          وضعیت: {preview.status === 'parsed'
+                            ? 'آماده ثبت'
+                            : preview.status === 'needs_review'
+                              ? 'نیازمند بازبینی'
+                              : preview.status}
+                          {' · '}ترمیم‌ها: {preview.repair_log.length}
+                        </p>
+                        <div className="mt-3 space-y-1 text-xs text-slate-700">
+                          <p>مفاهیم جاافتاده: {report?.missing_numbers?.join('، ') || 'ندارد'}</p>
+                          <p>مفاهیم نامعتبر: {report?.fabricated_numbers?.join('، ') || 'ندارد'}</p>
+                          <p>مقادیر نامعتبر: {report?.invalid_values?.map((item) => `${item.number}: ${item.reason}`).join(' | ') || 'ندارد'}</p>
+                          {report?.probable_incomplete ? (
+                            <p className="font-bold text-amber-800">احتمال ناقص بودن خروجی وجود دارد.</p>
+                          ) : null}
+                        </div>
+                        {preview.duplicate ? (
+                          <p className="mt-3 text-sm font-bold text-amber-800">
+                            این خروجی تکراری است و رکورد جدیدی ایجاد نمی‌کند.
+                          </p>
+                        ) : null}
+                        <div className="mt-4 flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void (async () => {
+                              setBusy(true)
+                              setError(null)
+                              try {
+                                const confirmation = await stage1Api.confirmManualPaste(
+                                  projectId,
+                                  selectedVersionId,
+                                  preview.paste_id,
+                                  false,
+                                )
+                                const skippedCount = Array.isArray(
+                                  confirmation.skipped_existing_result_ids,
+                                )
+                                  ? confirmation.skipped_existing_result_ids.length
+                                  : 0
+                                setManualReplacementCounts((counts) => ({
+                                  ...counts,
+                                  [bundle.id]: skippedCount,
+                                }))
+                                if (!skippedCount) markBundleSaved()
+                                setManualResults(
+                                  await stage1Api.manualResults(projectId, selectedVersionId),
+                                )
+                              } catch (confirmError) {
+                                setError(confirmError instanceof Error ? confirmError.message : 'ثبت نتایج ممکن نبود.')
+                              } finally {
+                                setBusy(false)
+                              }
+                            })()}
+                            className="rounded-lg bg-emerald-700 px-3 py-2 text-sm font-bold text-white disabled:opacity-50"
+                          >
+                            تأیید و ثبت نتایج
+                          </button>
+                          {replacementCount > 0 ? (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void (async () => {
+                                setBusy(true)
+                                setError(null)
+                                try {
+                                  await stage1Api.confirmManualPaste(
+                                    projectId,
+                                    selectedVersionId,
+                                    preview.paste_id,
+                                    true,
+                                  )
+                                  markBundleSaved()
+                                  setManualReplacementCounts((counts) => ({
+                                    ...counts,
+                                    [bundle.id]: 0,
+                                  }))
+                                  setManualResults(
+                                    await stage1Api.manualResults(projectId, selectedVersionId),
+                                  )
+                                } catch (replaceError) {
+                                  setError(replaceError instanceof Error ? replaceError.message : 'جایگزینی نتایج ممکن نبود.')
+                                } finally {
+                                  setBusy(false)
+                                }
+                              })()}
+                              className="rounded-lg border border-amber-400 bg-amber-50 px-3 py-2 text-sm font-bold text-amber-900"
+                            >
+                              جایگزین کن ({replacementCount})
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setManualPreviews((previews) => {
+                                const next = { ...previews }
+                                delete next[bundle.id]
+                                return next
+                              })
+                              setManualReplacementCounts((counts) => ({
+                                ...counts,
+                                [bundle.id]: 0,
+                              }))
+                            }}
+                            className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                          >
+                            انصراف
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </article>
+                )
+              })() : stage1Bundles?.bundles.length ? (
+                <p className="mt-4 rounded-xl bg-emerald-50 p-4 text-sm text-emerald-800">
+                  خروجی همهٔ بسته‌ها ذخیره شده است؛ خروجی‌های ثبت‌شده بسته شده‌اند.
+                </p>
+              ) : null}
+            </section>
+
+            {manualResults?.results.length ? (
+              <section className="rounded-2xl border border-slate-200 bg-white p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <h2 className="text-lg font-bold">جدول بازبینی پژوهشگر</h2>
+                  <button
+                    type="button"
+                    disabled={!manualResults.can_finalize || busy}
+                    onClick={() => void (async () => {
+                      setBusy(true)
+                      setError(null)
+                      try {
+                        await stage1Api.lockInterview(projectId, selectedVersionId)
+                        setManualResults(
+                          await stage1Api.manualResults(projectId, selectedVersionId),
+                        )
+                      } catch (lockError) {
+                        setError(lockError instanceof Error ? lockError.message : 'قفل نهایی ممکن نبود.')
+                      } finally {
+                        setBusy(false)
+                      }
+                    })()}
+                    className="rounded-xl bg-emerald-700 px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50"
+                  >
+                    تأیید نهایی مصاحبه
+                  </button>
+                  {manualResults.lock?.status === 'locked' ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const reason = window.prompt('دلیل باز کردن قفل مصاحبه را وارد کنید:')
+                        if (!reason?.trim()) return
+                        void stage1Api.unlockInterview(
+                          projectId,
+                          selectedVersionId,
+                          reason,
+                        ).then(() => stage1Api.manualResults(projectId, selectedVersionId))
+                          .then(setManualResults)
+                          .catch((unlockError) => setError(
+                            unlockError instanceof Error ? unlockError.message : 'باز کردن قفل ممکن نبود.',
+                          ))
+                      }}
+                      className="rounded-xl border border-red-300 px-4 py-2.5 text-sm font-bold text-red-700"
+                    >
+                      باز کردن قفل
+                    </button>
+                  ) : null}
+                </div>
+                <div className="mt-4 space-y-3">
+                  {manualResults.results.map((result) => (
+                    <article key={result.id} className="rounded-xl border border-slate-200 p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="font-bold">مفهوم {result.concept_number ?? 'نامشخص'}</p>
+                        <span className="rounded-full bg-slate-100 px-3 py-1 text-xs">
+                          {MANUAL_REVIEW_STATUS_LABELS[result.model_status]}
+                        </span>
+                      </div>
+                      <div className="mt-3 grid gap-3 text-sm md:grid-cols-2">
+                        <p><b>مفهوم اولیه:</b> {result.original_concept_text}</p>
+                        <p>
+                          <b>کد ثبت‌شده پژوهشگر:</b>{' '}
+                          {result.original_paradigm_category
+                            ? toParadigmPersian(result.original_paradigm_category)
+                            : 'ثبت نشده'}
+                        </p>
+                        <p><b>مفهوم پیشنهادی:</b> {result.proposed_concept_text || 'ندارد'}</p>
+                        <p>
+                          <b>کد تأییدشده یا پیشنهادی مدل:</b>{' '}
+                          {result.is_unknown
+                            ? 'نامشخص؛ نیازمند بررسی پژوهشگر'
+                            : result.proposed_paradigm_category
+                              ? toParadigmPersian(result.proposed_paradigm_category)
+                              : 'در انتظار ارزیابی هوش مصنوعی'}
+                        </p>
+                        <p><b>وضعیت کد:</b> {manualResultCodeStatus(result)}</p>
+                        <p className="md:col-span-2">
+                          <b>دلیل تصمیم با استناد به متن مصاحبه:</b>{' '}
+                          {result.proposal_reason || 'دلیل پیشنهاد در دسترس نیست.'}
+                        </p>
+                      </div>
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={
+                            result.model_status === 'not_reviewed' ||
+                            result.model_status === 'needs_review' ||
+                            result.model_status === 'unsure' ||
+                            result.is_unknown ||
+                            manualReviewLocked
+                          }
+                          onClick={() => void stage1Api.decideManualResult(
+                            projectId,
+                            result.id,
+                            { decision: 'accepted_ai', researcher: 'researcher', if_version: result.if_version },
+                          ).then(() => stage1Api.manualResults(projectId, selectedVersionId))
+                            .then(setManualResults)
+                            .catch((decisionError) => setError(
+                              decisionError instanceof Error ? decisionError.message : 'ذخیره تصمیم ممکن نبود.',
+                            ))}
+                          className="rounded-lg bg-emerald-700 px-3 py-2 text-sm font-bold text-white disabled:opacity-40"
+                        >
+                          پذیرش پیشنهاد
+                        </button>
+                        <button
+                          type="button"
+                          disabled={manualReviewLocked}
+                          onClick={() => void stage1Api.decideManualResult(
+                            projectId,
+                            result.id,
+                            { decision: 'kept_original', researcher: 'researcher', if_version: result.if_version },
+                          ).then(() => stage1Api.manualResults(projectId, selectedVersionId))
+                            .then(setManualResults)
+                            .catch((decisionError) => setError(
+                              decisionError instanceof Error ? decisionError.message : 'ذخیره تصمیم ممکن نبود.',
+                            ))}
+                          className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                        >
+                          حفظ مقدار اولیه
+                        </button>
+                        <button
+                          type="button"
+                          disabled={manualReviewLocked}
+                          onClick={() => {
+                            setManualEditingId(result.id)
+                            setManualEditText(result.original_concept_text)
+                            setManualEditCode('')
+                          }}
+                          className="rounded-lg border border-brand-300 px-3 py-2 text-sm text-brand-800"
+                        >
+                          ویرایش دستی
+                        </button>
+                      </div>
+                      {manualEditingId === result.id ? (
+                        <div className="mt-3 grid gap-3 rounded-xl border border-brand-200 bg-brand-50/40 p-3 md:grid-cols-2">
+                          <label className="text-sm font-bold">
+                            کد نهایی
+                            <select
+                              aria-label="کد نهایی"
+                              value={manualEditCode}
+                              onChange={(event) => setManualEditCode(event.target.value)}
+                              className="mt-2 w-full rounded-lg border border-slate-300 bg-white p-2"
+                            >
+                              <option value="" disabled>یکی از شش جایگاه را انتخاب کنید</option>
+                              <option value="CAUSAL">شرایط علّی</option>
+                              <option value="CONTEXT">شرایط زمینه‌ای</option>
+                              <option value="INTERVENING">شرایط مداخله‌گر</option>
+                              <option value="STRATEGY">راهبردهای کنش و تعامل</option>
+                              <option value="CONSEQUENCE">پیامدها</option>
+                              <option value="CENTRAL">پدیده محوری</option>
+                            </select>
+                          </label>
+                          <label className="text-sm font-bold">
+                            مفهوم نهایی
+                            <textarea
+                              aria-label="مفهوم نهایی"
+                              value={manualEditText}
+                              onChange={(event) => setManualEditText(event.target.value)}
+                              rows={3}
+                              className="mt-2 w-full rounded-lg border border-slate-300 p-2"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            disabled={!manualEditText.trim() || !manualEditCode}
+                            onClick={() => void stage1Api.decideManualResult(
+                              projectId,
+                              result.id,
+                              {
+                                decision: 'modified',
+                                final_concept_text: manualEditText,
+                                final_paradigm_category: manualEditCode,
+                                researcher: 'researcher',
+                                if_version: result.if_version,
+                              },
+                            ).then(() => stage1Api.manualResults(projectId, selectedVersionId))
+                              .then((data) => {
+                                setManualResults(data)
+                                setManualEditingId('')
+                              })
+                              .catch((decisionError) => setError(
+                                decisionError instanceof Error ? decisionError.message : 'ذخیره ویرایش ممکن نبود.',
+                              ))}
+                            className="rounded-lg bg-brand-700 px-3 py-2 text-sm font-bold text-white disabled:opacity-50"
+                          >
+                            ثبت ویرایش
+                          </button>
+                        </div>
+                      ) : null}
+                    </article>
+                  ))}
+                </div>
+              </section>
+            ) : null}
+          </section>
+        ) : null}
+
+        {stage === 1 && stage1Mode === 'ai' ? (
+          <section className="mt-5 rounded-2xl border border-violet-200 bg-violet-50/40 p-5">
+            <h2 className="text-lg font-bold text-slate-950">
+              بسته‌های بازبینی هوش مصنوعی
+            </h2>
+            {!stage1Bundles ? (
+              <p className="mt-2 text-sm text-slate-600">
+                برای آماده‌سازی بسته‌ها، «اجرای مرحله با API هوش مصنوعی» را بزنید.
+              </p>
+            ) : (
+              <div className="mt-4 space-y-3">
+                {stage1Bundles.bundles.map((bundle) => (
+                  <article
+                    key={bundle.id}
+                    className="rounded-xl border border-violet-200 bg-white p-4"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <p className="font-bold text-slate-900">
+                          بسته {bundle.bundle_index}
+                        </p>
+                        <p className="mt-1 text-xs text-slate-500">
+                          پرامپت {bundle.prompt_version} · مفاهیم{' '}
+                          {bundle.concept_numbers.join('، ') || 'ندارد'} ·
+                          حدود {bundle.estimated_tokens} توکن
+                        </p>
+                        {bundle.oversized ? (
+                          <p className="mt-2 text-xs font-bold text-amber-700">
+                            یک پاراگراف جداگانه بزرگ‌تر از بودجه معمول نگهداری شد.
+                          </p>
+                        ) : null}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void copyPrompt(bundle.complete_prompt, bundle.id)}
+                        className="rounded-lg border border-brand-300 bg-brand-50 px-3 py-2 text-sm font-bold text-brand-800"
+                      >
+                        {copiedPromptId === bundle.id
+                          ? 'کپی شد'
+                          : 'کپی پرامپت کامل'}
+                      </button>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+        ) : null}
+
         {loading ? (
           <div className="mt-8 flex items-center gap-2 text-slate-500">
             <LoaderCircle size={18} className="animate-spin" />
             در حال بارگذاری...
           </div>
         ) : (
-          <StageContent
-            stage={stage}
-            reviews={reviews}
-            axial={axial}
-            repositories={repositories}
-            categories={categories}
-            merges={merges}
-            models={models}
-            selectedVersionId={selectedVersionId}
-            decideReview={decideReview}
-            decideAxialProposal={decideAxialProposal}
-            decideAxialText={decideAxialText}
-            decideAxialClassification={decideAxialClassification}
-            decideAxialUnassigned={decideAxialUnassigned}
-            approveVersion={approveVersion}
-          />
+          stage === 1 && stage1Mode === 'manual' ? null : (
+            <StageContent
+              stage={stage}
+              reviews={reviews}
+              axial={axial}
+              repositories={repositories}
+              categories={categories}
+              merges={merges}
+              models={models}
+              selectedVersionId={selectedVersionId}
+              decideReview={decideReview}
+              decideAxialProposal={decideAxialProposal}
+              decideAxialText={decideAxialText}
+              decideAxialClassification={decideAxialClassification}
+              decideAxialUnassigned={decideAxialUnassigned}
+              approveVersion={approveVersion}
+            />
+          )
         )}
       </div>
     </main>

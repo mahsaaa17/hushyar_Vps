@@ -3,6 +3,9 @@ import json
 import logging
 import os
 import tempfile
+from datetime import datetime, timezone
+import re
+import unicodedata
 from uuid import UUID
 from pathlib import Path
 from typing import Any, Literal
@@ -33,6 +36,13 @@ from .schemas import (
     original_paradigm_category,
     validate_stage1_batch,
 )
+from .stage1_output import normalize_output, parse_output
+from .stage1_review import (
+    PROMPT_VERSION,
+    build_stage1_review_data,
+    package_review_data,
+)
+from .paradigm import PARADIGM_POSITIONS
 
 
 logger = logging.getLogger(__name__)
@@ -140,6 +150,7 @@ class VersionCreate(BaseModel):
     input_version_ids: list[UUID] = Field(default_factory=list)
     output_data: dict[str, Any] = Field(default_factory=dict)
     created_by: str = "researcher"
+    execution_mode: Literal["manual", "ai"] | None = None
 
 
 class ApprovalPayload(BaseModel):
@@ -165,6 +176,35 @@ class Stage1JobCreate(BaseModel):
     batch_size: int = Field(default=10, ge=1, le=20)
     actor: str = "researcher"
     approved_code_ids: list[UUID] = Field(default_factory=list)
+
+
+class Stage1ManualPaste(BaseModel):
+    interview_id: UUID
+    bundle_id: UUID | None = None
+    bundle_index: int | None = None
+    attempt_no: int = Field(default=1, ge=1, le=2)
+    prompt_version: str = "stage1/v2"
+    raw_text: str
+    replacement_confirmed: bool = False
+
+
+class Stage1ResultDecision(BaseModel):
+    decision: Literal["accepted_ai", "kept_original", "modified", "rejected"]
+    final_concept_text: str | None = None
+    final_paradigm_category: str | None = None
+    researcher: str = "researcher"
+    comment: str | None = None
+    if_version: UUID | None = None
+
+
+class Stage1UnlockRequest(BaseModel):
+    reason: str = ""
+    researcher: str = "researcher"
+
+
+class Stage1PasteConfirm(BaseModel):
+    replacement_confirmed: bool = False
+    actor: str = "researcher"
 
 
 class AxialProposalDecision(BaseModel):
@@ -812,8 +852,8 @@ def create_version(
             """
             INSERT INTO stage_versions
             (project_id, stage_number, scope_key, version_number,
-             output_data, status, created_by)
-            VALUES (%s, %s, %s, %s, %s, 'draft', %s)
+             output_data, status, created_by, execution_mode)
+            VALUES (%s, %s, %s, %s, %s, 'draft', %s, %s)
             RETURNING *
             """,
             (
@@ -822,7 +862,8 @@ def create_version(
                 payload.scope_key,
                 next_version,
                 Jsonb(payload.output_data),
-                payload.created_by
+                payload.created_by,
+                payload.execution_mode if stage_number == 1 else None,
             )
         ).fetchone()
 
@@ -937,6 +978,8 @@ def approve_version(
                   )
                   AND approved_concept_text IS NOT NULL
                   AND approved_paradigm_category IS NOT NULL
+                  """ + (
+                    """
                   AND ai_formulation_status IS NOT NULL
                   AND NULLIF(BTRIM(ai_formulation_reasoning), '') IS NOT NULL
                   AND (
@@ -969,6 +1012,10 @@ def approve_version(
                         AND cel.passage_id=concept_reviews.evidence_passage_id
                         AND POSITION(concept_reviews.evidence_quote IN sp.passage_text) > 0
                   )
+                    """
+                    if row.get("execution_mode") != "manual"
+                    else ""
+                  ) + """
                 """,
                 (project_id, version_id)
             ).fetchone()["total"]
@@ -2247,8 +2294,895 @@ def get_interview_analysis_input(
         }
 
 
+@app.post(
+    "/projects/{project_id}/versions/{version_id}/stage1-review-bundles"
+)
+def create_stage1_review_bundles(project_id: UUID, version_id: UUID):
+    with get_db() as conn:
+        require_project(conn, project_id)
+        version, interview_id = get_stage1_version(conn, project_id, version_id)
+        if version["status"] not in ("draft", "under_review"):
+            raise HTTPException(409, "Stage version is not editable")
+
+        interview = conn.execute(
+            """
+            SELECT id, interview_code, title
+            FROM interviews
+            WHERE id=%s AND project_id=%s
+            """,
+            (interview_id, project_id),
+        ).fetchone()
+        passages = conn.execute(
+            """
+            SELECT id, source_key, passage_text, sequence_no
+            FROM source_passages
+            WHERE project_id=%s AND interview_id=%s
+            ORDER BY sequence_no
+            """,
+            (project_id, interview_id),
+        ).fetchall()
+        concepts = conn.execute(
+            """
+            SELECT
+                c.id,
+                c.source_key,
+                c.concept_text,
+                c.sequence_no,
+                COALESCE((
+                    SELECT jsonb_agg(
+                        jsonb_build_object(
+                            'id', ic.id,
+                            'code_text', ic.code_text,
+                            'description', ic.description
+                        )
+                        ORDER BY ic.code_text
+                    )
+                    FROM concept_code_links ccl
+                    JOIN initial_codes ic
+                      ON ic.id=ccl.code_id
+                     AND ic.project_id=ccl.project_id
+                    WHERE ccl.project_id=c.project_id
+                      AND ccl.concept_id=c.id
+                ), '[]'::jsonb) AS codes,
+                COALESCE((
+                    SELECT jsonb_agg(
+                        jsonb_build_object(
+                            'passage_id', sp.id,
+                            'passage_source_key', sp.source_key,
+                            'passage_sequence_no', sp.sequence_no,
+                            'passage_text', sp.passage_text,
+                            'evidence_text', cel.evidence_text
+                        )
+                        ORDER BY sp.sequence_no
+                    )
+                    FROM concept_evidence_links cel
+                    JOIN source_passages sp
+                      ON sp.id=cel.passage_id
+                     AND sp.project_id=cel.project_id
+                    WHERE cel.project_id=c.project_id
+                      AND cel.concept_id=c.id
+                ), '[]'::jsonb) AS evidence
+            FROM meaningful_concepts c
+            WHERE c.project_id=%s AND c.interview_id=%s
+            ORDER BY c.sequence_no, c.source_key
+            """,
+            (project_id, interview_id),
+        ).fetchall()
+
+        if not concepts:
+            raise HTTPException(409, "This interview has no concepts")
+
+        data = build_stage1_review_data(interview, passages, concepts)
+        packages = package_review_data(data)
+        prompt_path = Path("prompts/stage1/v2.txt")
+        prompt_template = prompt_path.read_text(encoding="utf-8")
+        if "{{DATA}}" not in prompt_template:
+            raise HTTPException(500, "Stage 1 prompt template is missing {{DATA}}")
+
+        created_at = datetime.now(timezone.utc).isoformat()
+        bundles = []
+        for package in packages:
+            passage_sections = []
+            for passage in package["passages"]:
+                section_lines = [
+                    f"## {passage['source_key']}",
+                    f"متن: {passage['text']}" if passage["text"] else "متن: نامشخص",
+                ]
+                for concept in passage["concepts"]:
+                    section_lines.append(
+                        f"{concept['number']} | {concept['position']} | {concept['concept']}"
+                        + (
+                            f"\nشواهد: {concept['evidence_text']}"
+                            if concept["evidence_text"]
+                            else ""
+                        )
+                    )
+                section_lines.append("")
+                passage_sections.append("\n".join(section_lines))
+
+            data_text = "\n".join(
+                [
+                    f"مصاحبه: {interview['interview_code']}",
+                    f"شماره بسته: {package['bundle_index']}",
+                    f"شماره مفاهیم: {', '.join(str(n) for n in package['concept_numbers'])}",
+                    f"زمان ایجاد بسته: {created_at}",
+                    "",
+                    "\n".join(passage_sections),
+                ]
+            )
+            complete_prompt = prompt_template.replace("{{DATA}}", data_text)
+            prompt_hash = sha256(complete_prompt.encode("utf-8")).hexdigest()
+            oversized = package["estimated_tokens"] > 8000
+
+            row = conn.execute(
+                """
+                INSERT INTO stage1_review_bundles (
+                    project_id, stage_version_id, interview_id, bundle_index,
+                    prompt_version, concept_numbers, concept_ids, data_snapshot,
+                    complete_prompt, complete_prompt_sha256, estimated_tokens, oversized
+                )
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (stage_version_id, bundle_index)
+                DO UPDATE SET
+                    prompt_version=EXCLUDED.prompt_version,
+                    concept_numbers=EXCLUDED.concept_numbers,
+                    concept_ids=EXCLUDED.concept_ids,
+                    data_snapshot=EXCLUDED.data_snapshot,
+                    complete_prompt=EXCLUDED.complete_prompt,
+                    complete_prompt_sha256=EXCLUDED.complete_prompt_sha256,
+                    estimated_tokens=EXCLUDED.estimated_tokens,
+                    oversized=EXCLUDED.oversized,
+                    created_at=NOW()
+                RETURNING id, bundle_index, prompt_version, concept_numbers,
+                          estimated_tokens, oversized, complete_prompt,
+                          complete_prompt_sha256, created_at
+                """,
+                (
+                    project_id,
+                    version_id,
+                    interview_id,
+                    package["bundle_index"],
+                    PROMPT_VERSION,
+                    Jsonb(package["concept_numbers"]),
+                    package["concept_ids"],
+                    Jsonb({
+                        "interview_id": str(interview_id),
+                        "passages": package["passages"],
+                    }),
+                    complete_prompt,
+                    prompt_hash,
+                    package["estimated_tokens"],
+                    oversized,
+                ),
+            ).fetchone()
+            bundles.append({
+                "id": str(row["id"]),
+                "bundle_index": row["bundle_index"],
+                "prompt_version": row["prompt_version"],
+                "concept_numbers": row["concept_numbers"],
+                "concept_count": len(package["concept_ids"]),
+                "estimated_tokens": row["estimated_tokens"],
+                "oversized": row["oversized"],
+                "complete_prompt": row["complete_prompt"],
+                "complete_prompt_sha256": row["complete_prompt_sha256"],
+                "created_at": row["created_at"],
+            })
+
+        return {
+            "prompt_version": PROMPT_VERSION,
+            "interview_id": str(interview_id),
+            "stage_version_id": str(version_id),
+            "bundles": bundles,
+        }
+
+
+@app.get("/stage1/paradigm-mapping")
+def get_stage1_paradigm_mapping():
+    return {
+        "positions": [
+            {
+                "standard": standard,
+                "persian": persian,
+            }
+            for standard, persian in PARADIGM_POSITIONS.items()
+        ],
+        "unknown": "UNKNOWN",
+    }
+
+
 # -------------------------
-# Shared AI settings
+@app.post("/projects/{project_id}/versions/{version_id}/stage1-pastes")
+def save_stage1_manual_paste(
+    project_id: UUID,
+    version_id: UUID,
+    payload: Stage1ManualPaste,
+):
+    if not payload.raw_text.strip():
+        raise HTTPException(400, "Paste text cannot be empty")
+
+    raw_hash = sha256(payload.raw_text.encode("utf-8")).hexdigest()
+    with get_db() as conn:
+        require_project(conn, project_id, active=True)
+        version, interview_id = get_stage1_version(conn, project_id, version_id)
+        if payload.interview_id != interview_id:
+            raise HTTPException(400, "Paste interview does not match the Stage 1 version")
+        if version["status"] not in ("draft", "under_review"):
+            raise HTTPException(409, "Locked or approved Stage 1 versions cannot receive paste")
+
+        existing_duplicate = conn.execute(
+            """
+            SELECT id
+            FROM stage1_model_pastes
+            WHERE project_id=%s AND interview_id=%s
+              AND bundle_index IS NOT DISTINCT FROM %s
+              AND raw_sha256=%s
+            LIMIT 1
+            """,
+            (project_id, interview_id, payload.bundle_index, raw_hash),
+        ).fetchone()
+        if existing_duplicate:
+            paste_id = existing_duplicate["id"]
+        else:
+            bundle = None
+            bundle_index = payload.bundle_index
+            if payload.bundle_id:
+                bundle = conn.execute(
+                    """
+                    SELECT id, bundle_index, concept_numbers
+                    FROM stage1_review_bundles
+                    WHERE id=%s AND project_id=%s AND stage_version_id=%s
+                    """,
+                    (payload.bundle_id, project_id, version_id),
+                ).fetchone()
+                if not bundle:
+                    raise HTTPException(404, "Review bundle not found")
+                bundle_index = bundle["bundle_index"]
+
+            if bundle:
+                input_numbers = [
+                    int(number) for number in (bundle["concept_numbers"] or [])
+                ]
+            else:
+                input_numbers = [
+                    int(row["sequence_no"])
+                    for row in conn.execute(
+                        """
+                        SELECT sequence_no
+                        FROM meaningful_concepts
+                        WHERE project_id=%s AND interview_id=%s
+                        ORDER BY sequence_no
+                        """,
+                        (project_id, interview_id),
+                    ).fetchall()
+                    if row["sequence_no"] is not None
+                ]
+
+            normalized, repair_log = normalize_output(payload.raw_text)
+            parsed = parse_output(
+                normalized,
+                input_numbers,
+                require_code_status=payload.prompt_version == "stage1/v2",
+            )
+            status = "needs_review" if parsed["invalid_values"] or parsed["missing_numbers"] else "parsed"
+
+            row = conn.execute(
+                """
+                INSERT INTO stage1_model_pastes (
+                    project_id, stage_version_id, interview_id, bundle_id,
+                    bundle_index, attempt_no, prompt_version, raw_text,
+                    normalized_text, raw_sha256, repair_log, parsed_payload,
+                    validation_report, status
+                )
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                RETURNING id
+                """,
+                (
+                    project_id,
+                    version_id,
+                    interview_id,
+                    payload.bundle_id,
+                    bundle_index,
+                    payload.attempt_no,
+                    payload.prompt_version,
+                    payload.raw_text,
+                    normalized,
+                    raw_hash,
+                    Jsonb(repair_log),
+                    Jsonb(parsed),
+                    Jsonb({
+                        "input_numbers": input_numbers,
+                        "missing_numbers": parsed["missing_numbers"],
+                        "fabricated_numbers": parsed["fabricated_numbers"],
+                        "duplicate_numbers": parsed["duplicate_numbers"],
+                        "invalid_values": parsed["invalid_values"],
+                        "probable_incomplete": parsed["probable_incomplete"],
+                    }),
+                    status,
+                ),
+            ).fetchone()
+            paste_id = row["id"]
+
+        paste = conn.execute(
+            """
+            SELECT *
+            FROM stage1_model_pastes
+            WHERE id=%s AND project_id=%s
+            """,
+            (paste_id, project_id),
+        ).fetchone()
+
+        return {
+            "paste_id": str(paste["id"]),
+            "duplicate": bool(existing_duplicate),
+            "raw_text": paste["raw_text"],
+            "normalized_text": paste["normalized_text"],
+            "repair_log": paste["repair_log"],
+            "parsed_payload": paste["parsed_payload"],
+            "validation_report": paste["validation_report"],
+            "status": paste["status"],
+            "created_at": paste["created_at"],
+        }
+
+
+@app.post("/projects/{project_id}/versions/{version_id}/stage1-pastes/{paste_id}/confirm")
+def confirm_stage1_manual_paste(
+    project_id: UUID,
+    version_id: UUID,
+    paste_id: UUID,
+    payload: Stage1PasteConfirm,
+):
+    with get_db() as conn:
+        require_project(conn, project_id, active=True)
+        version, interview_id = get_stage1_version(conn, project_id, version_id)
+        if version["status"] not in ("draft", "under_review"):
+            raise HTTPException(409, "Approved or locked Stage 1 versions cannot be changed")
+
+        paste = conn.execute(
+            """
+            SELECT *
+            FROM stage1_model_pastes
+            WHERE id=%s AND project_id=%s
+              AND stage_version_id=%s AND interview_id=%s
+            """,
+            (paste_id, project_id, version_id, interview_id),
+        ).fetchone()
+        if not paste:
+            raise HTTPException(404, "Paste not found")
+
+        concepts = conn.execute(
+            """
+            SELECT
+                c.id, c.sequence_no, c.concept_text,
+                COALESCE((
+                    SELECT jsonb_agg(
+                        jsonb_build_object(
+                            'category', ic.code_text
+                        )
+                        ORDER BY ic.code_text
+                    )
+                    FROM concept_code_links ccl
+                    JOIN initial_codes ic
+                      ON ic.id=ccl.code_id
+                     AND ic.project_id=ccl.project_id
+                    WHERE ccl.project_id=c.project_id
+                      AND ccl.concept_id=c.id
+                ), '[]'::jsonb) AS original_categories
+            FROM meaningful_concepts c
+            WHERE c.project_id=%s AND c.interview_id=%s
+            ORDER BY c.sequence_no
+            """,
+            (project_id, interview_id),
+        ).fetchall()
+
+        block_map = {
+            int(block["number"]): block
+            for block in (paste["parsed_payload"].get("blocks") or [])
+        }
+        replaced_count = 0
+        skipped_conflicts = []
+
+        bundle_numbers = None
+        if paste["bundle_id"]:
+            bundle_row = conn.execute(
+                """
+                SELECT concept_numbers
+                FROM stage1_review_bundles
+                WHERE id=%s AND project_id=%s
+                """,
+                (paste["bundle_id"], project_id),
+            ).fetchone()
+            if bundle_row:
+                bundle_numbers = {
+                    int(number)
+                    for number in (bundle_row["concept_numbers"] or [])
+                }
+
+        for concept in concepts:
+            number = int(concept["sequence_no"]) if concept["sequence_no"] is not None else None
+            if bundle_numbers is not None and number not in bundle_numbers:
+                continue
+            if not number or number not in block_map:
+                model_status = "not_reviewed"
+                proposed_text = None
+                proposed_category = None
+                reason = "این مفهوم در خروجی بررسی نشده یا پاسخ ناقص است."
+                unknown = False
+            else:
+                block = block_map[number]
+                code = block["code"]
+                text = block["concept"]
+                if code == "UNSURE":
+                    model_status = "unsure"
+                    proposed_category = None
+                    unknown = False
+                elif code == "UNKNOWN" or block["needs_review"]:
+                    model_status = "needs_review"
+                    proposed_category = None
+                    unknown = True
+                elif code == "SAME":
+                    model_status = "unchanged"
+                    proposed_category = canonical_paradigm_category(
+                        concept["original_categories"][0].get("category")
+                    ) if concept["original_categories"] else None
+                    unknown = proposed_category is None
+                else:
+                    proposed_category = canonical_paradigm_category(code)
+                    unknown = proposed_category is None
+                    model_status = "suggested" if (
+                        proposed_category
+                        and proposed_category != canonical_paradigm_category(
+                            concept["original_categories"][0].get("category")
+                        )
+                        or text not in (None, "SAME", "بدون تغییر")
+                        and text != concept["concept_text"]
+                    ) else "unchanged"
+
+                proposed_text = (
+                    concept["concept_text"]
+                    if text in (None, "SAME", "بدون تغییر")
+                    else text
+                )
+                reason = block["reason"] or "دلیل پیشنهاد در خروجی ثبت نشده است."
+
+            original_category = (
+                canonical_paradigm_category(
+                    concept["original_categories"][0].get("category")
+                )
+                if concept["original_categories"]
+                else None
+            )
+
+            existing = conn.execute(
+                """
+                SELECT id, updated_at
+                FROM stage1_review_results
+                WHERE project_id=%s AND stage_version_id=%s AND concept_id=%s
+                """,
+                (project_id, version_id, concept["id"]),
+            ).fetchone()
+            if existing and not payload.replacement_confirmed:
+                skipped_conflicts.append(str(concept["id"]))
+                continue
+
+            conn.execute(
+                """
+                INSERT INTO stage1_review_results (
+                    project_id, stage_version_id, interview_id, concept_id,
+                    paste_id, bundle_id, concept_number,
+                    original_concept_text, original_paradigm_category,
+                    proposed_concept_text, proposed_paradigm_category,
+                    proposal_reason, model_status, is_unknown, is_replaced,
+                    replacement_source_paste_id, if_version
+                )
+                VALUES (
+                    %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s
+                )
+                ON CONFLICT (stage_version_id, concept_id)
+                DO UPDATE SET
+                    paste_id=EXCLUDED.paste_id,
+                    bundle_id=EXCLUDED.bundle_id,
+                    proposed_concept_text=EXCLUDED.proposed_concept_text,
+                    proposed_paradigm_category=EXCLUDED.proposed_paradigm_category,
+                    proposal_reason=EXCLUDED.proposal_reason,
+                    model_status=EXCLUDED.model_status,
+                    is_unknown=EXCLUDED.is_unknown,
+                    is_replaced=TRUE,
+                    replacement_source_paste_id=EXCLUDED.paste_id,
+                    researcher_decision='pending',
+                    final_concept_text=NULL,
+                    final_paradigm_category=NULL,
+                    researcher_comment=NULL,
+                    reviewed_by=NULL,
+                    reviewed_at=NULL,
+                    updated_at=NOW()
+                """,
+                (
+                    project_id,
+                    version_id,
+                    interview_id,
+                    concept["id"],
+                    paste_id,
+                    paste["bundle_id"],
+                    number,
+                    concept["concept_text"],
+                    original_category,
+                    proposed_text,
+                    proposed_category,
+                    reason,
+                    model_status,
+                    unknown,
+                    False,
+                    paste_id,
+                    paste["id"],
+                ),
+            )
+            if existing:
+                replaced_count += 1
+
+        write_audit(
+            conn,
+            project_id,
+            "stage1_model_pastes",
+            paste_id,
+            "confirmed" if not skipped_conflicts else "confirmed_with_existing_results",
+            payload.actor,
+            {
+                "replacement_confirmed": payload.replacement_confirmed,
+                "replaced_count": replaced_count,
+                "skipped_existing_result_ids": skipped_conflicts,
+            },
+        )
+        return {
+            "paste_id": str(paste_id),
+            "replaced_count": replaced_count,
+            "skipped_existing_result_ids": skipped_conflicts,
+        }
+
+
+@app.get("/projects/{project_id}/versions/{version_id}/stage1-review-results")
+def get_stage1_manual_results(project_id: UUID, version_id: UUID):
+    with get_db() as conn:
+        require_project(conn, project_id)
+        version, interview_id = get_stage1_version(conn, project_id, version_id)
+        results = conn.execute(
+            """
+            SELECT r.*
+            FROM stage1_review_results r
+            WHERE r.project_id=%s
+              AND r.stage_version_id=%s
+              AND r.interview_id=%s
+            ORDER BY r.concept_number
+            """,
+            (project_id, version_id, interview_id),
+        ).fetchall()
+        lock = conn.execute(
+            """
+            SELECT *
+            FROM stage1_interview_locks
+            WHERE project_id=%s AND stage_version_id=%s AND interview_id=%s
+            """,
+            (project_id, version_id, interview_id),
+        ).fetchone()
+        concepts = conn.execute(
+            """
+            SELECT id
+            FROM meaningful_concepts
+            WHERE project_id=%s AND interview_id=%s
+            """,
+            (project_id, interview_id),
+        ).fetchall()
+        result_by_id = {str(row["concept_id"]): row for row in results}
+        complete = len(concepts) > 0
+        for concept in concepts:
+            row = result_by_id.get(str(concept["id"]))
+            if not row:
+                complete = False
+                break
+            if row["model_status"] in ("not_reviewed", "needs_review", "unsure"):
+                complete = False
+                break
+            if row["researcher_decision"] == "pending":
+                complete = False
+                break
+            if row["is_unknown"] or canonical_paradigm_category(
+                row["final_paradigm_category"]
+            ) is None:
+                complete = False
+                break
+        return {
+            "results": results,
+            "lock": lock,
+            "can_finalize": complete and (lock is None or lock["status"] != "locked"),
+        }
+
+
+@app.patch("/projects/{project_id}/stage1-review-results/{result_id}")
+def decide_stage1_manual_result(
+    project_id: UUID,
+    result_id: UUID,
+    payload: Stage1ResultDecision,
+):
+    with get_db() as conn:
+        require_project(conn, project_id, active=True)
+        row = conn.execute(
+            """
+            SELECT r.*, sv.status AS version_status
+            FROM stage1_review_results r
+            JOIN stage_versions sv
+              ON sv.id=r.stage_version_id AND sv.project_id=r.project_id
+            WHERE r.id=%s AND r.project_id=%s
+            """,
+            (result_id, project_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Stage 1 review result not found")
+        lock = conn.execute(
+            """
+            SELECT status
+            FROM stage1_interview_locks
+            WHERE project_id=%s AND stage_version_id=%s AND interview_id=%s
+            """,
+            (project_id, row["stage_version_id"], row["interview_id"]),
+        ).fetchone()
+        if lock and lock["status"] == "locked":
+            raise HTTPException(409, "The interview is locked")
+        if row["version_status"] not in ("draft", "under_review"):
+            raise HTTPException(409, "Stage 1 is not editable")
+        if payload.if_version is not None and payload.if_version != row["if_version"]:
+            raise HTTPException(
+                409,
+                "Conflict detected; the review result changed while the form was open.",
+            )
+
+        final_text = row["original_concept_text"]
+        final_category = canonical_paradigm_category(row["original_paradigm_category"])
+        if payload.decision == "accepted_ai":
+            if row["model_status"] in ("not_reviewed", "needs_review", "unsure"):
+                raise HTTPException(400, "This result cannot accept an AI proposal")
+            if row["is_unknown"]:
+                raise HTTPException(400, "UNKNOWN code cannot be accepted")
+            final_text = row["proposed_concept_text"] or row["original_concept_text"]
+            final_category = canonical_paradigm_category(
+                row["proposed_paradigm_category"]
+            )
+        elif payload.decision == "modified":
+            if not payload.final_concept_text or not payload.final_concept_text.strip():
+                raise HTTPException(400, "Final concept text cannot be empty")
+            final_category = canonical_paradigm_category(
+                payload.final_paradigm_category
+            )
+            if final_category is None:
+                raise HTTPException(400, "Select one of the six valid paradigm positions")
+            final_text = payload.final_concept_text.strip()
+        elif payload.decision == "kept_original":
+            final_category = canonical_paradigm_category(
+                row["original_paradigm_category"]
+            )
+            if final_category is None:
+                raise HTTPException(400, "Original category cannot be safely normalized")
+        if final_category is None:
+            raise HTTPException(400, "A valid final code is required")
+
+        conn.execute(
+            """
+            UPDATE stage1_review_results
+            SET researcher_decision=%s,
+                final_concept_text=%s,
+                final_paradigm_category=%s,
+                researcher_comment=%s,
+                reviewed_by=%s,
+                reviewed_at=NOW(),
+                updated_at=NOW()
+            WHERE id=%s AND project_id=%s
+            """,
+            (
+                payload.decision,
+                final_text,
+                final_category,
+                payload.comment,
+                payload.researcher,
+                result_id,
+                project_id,
+            ),
+        )
+        write_audit(
+            conn,
+            project_id,
+            "stage1_review_results",
+            result_id,
+            f"researcher_decision_{payload.decision}",
+            payload.researcher,
+            {
+                "final_concept_text": final_text,
+                "final_paradigm_category": final_category,
+                "comment": payload.comment,
+            },
+        )
+        return {
+            "id": str(result_id),
+            "researcher_decision": payload.decision,
+            "final_concept_text": final_text,
+            "final_paradigm_category": final_category,
+        }
+
+
+@app.post("/projects/{project_id}/versions/{version_id}/stage1-lock")
+def lock_stage1_interview(
+    project_id: UUID,
+    version_id: UUID,
+    payload: Stage1UnlockRequest,
+):
+    with get_db() as conn:
+        require_project(conn, project_id, active=True)
+        version, interview_id = get_stage1_version(conn, project_id, version_id)
+        if version["status"] not in ("draft", "under_review"):
+            raise HTTPException(409, "Only editable Stage 1 versions can be finalized")
+        concepts = conn.execute(
+            """
+            SELECT id
+            FROM meaningful_concepts
+            WHERE project_id=%s AND interview_id=%s
+            """,
+            (project_id, interview_id),
+        ).fetchall()
+        for concept in concepts:
+            row = conn.execute(
+                """
+                SELECT *
+                FROM stage1_review_results
+                WHERE project_id=%s AND stage_version_id=%s
+                  AND concept_id=%s
+                """,
+                (project_id, version_id, concept["id"]),
+            ).fetchone()
+            if not row:
+                raise HTTPException(409, "Every concept must have a final decision")
+            if row["model_status"] in ("not_reviewed", "needs_review", "unsure"):
+                raise HTTPException(409, "Unreviewed or unresolved concepts cannot be finalized")
+            if row["researcher_decision"] == "pending":
+                raise HTTPException(409, "Every concept must have a researcher decision")
+            if row["is_unknown"] or canonical_paradigm_category(
+                row["final_paradigm_category"]
+            ) is None:
+                raise HTTPException(409, "A final UNKNOWN code cannot be locked")
+
+        rows = conn.execute(
+            """
+            SELECT *
+            FROM stage1_review_results
+            WHERE project_id=%s AND stage_version_id=%s AND interview_id=%s
+            ORDER BY concept_number
+            """,
+            (project_id, version_id, interview_id),
+        ).fetchall()
+        final_output = {
+            "project_id": str(project_id),
+            "stage_version_id": str(version_id),
+            "interview_id": str(interview_id),
+            "concept_results": [
+                {
+                    "concept_id": str(row["concept_id"]),
+                    "concept_number": row["concept_number"],
+                    "final_concept_text": row["final_concept_text"],
+                    "final_paradigm_category": row["final_paradigm_category"],
+                }
+                for row in rows
+            ],
+        }
+        final_hash = sha256(
+            json.dumps(final_output, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        lock = conn.execute(
+            """
+            INSERT INTO stage1_interview_locks (
+                project_id, stage_version_id, interview_id, status,
+                locked_by, locked_at, final_output_hash, final_output
+            )
+            VALUES (%s,%s,%s,'locked',%s,NOW(),%s,%s)
+            ON CONFLICT (stage_version_id, interview_id)
+            DO UPDATE SET
+                status='locked',
+                locked_by=EXCLUDED.locked_by,
+                locked_at=NOW(),
+                final_output_hash=EXCLUDED.final_output_hash,
+                final_output=EXCLUDED.final_output,
+                updated_at=NOW()
+            RETURNING *
+            """,
+            (
+                project_id,
+                version_id,
+                interview_id,
+                payload.researcher,
+                final_hash,
+                Jsonb(final_output),
+            ),
+        ).fetchone()
+        conn.execute(
+            """
+            UPDATE stage_versions
+            SET status='approved', approved_by=%s, approved_at=NOW()
+            WHERE id=%s AND project_id=%s
+            """,
+            (payload.researcher, version_id, project_id),
+        )
+        write_audit(
+            conn,
+            project_id,
+            "stage1_interview_locks",
+            lock["id"],
+            "locked",
+            payload.researcher,
+            {"final_output_hash": final_hash},
+        )
+        return {
+            "status": "locked",
+            "stage_version_id": str(version_id),
+            "interview_id": str(interview_id),
+            "final_output_hash": final_hash,
+        }
+
+
+@app.post("/projects/{project_id}/versions/{version_id}/stage1-unlock")
+def unlock_stage1_interview(
+    project_id: UUID,
+    version_id: UUID,
+    payload: Stage1UnlockRequest,
+):
+    if not payload.reason.strip():
+        raise HTTPException(400, "Unlock reason is required")
+    with get_db() as conn:
+        require_project(conn, project_id, active=True)
+        version, interview_id = get_stage1_version(conn, project_id, version_id)
+        lock = conn.execute(
+            """
+            SELECT *
+            FROM stage1_interview_locks
+            WHERE project_id=%s AND stage_version_id=%s
+              AND interview_id=%s AND status='locked'
+            """,
+            (project_id, version_id, interview_id),
+        ).fetchone()
+        if not lock:
+            raise HTTPException(409, "Interview is not locked")
+        conn.execute(
+            """
+            UPDATE stage1_interview_locks
+            SET status='unlocked',
+                unlock_reason=%s,
+                unlocked_by=%s,
+                unlocked_at=NOW(),
+                previous_lock_hash=COALESCE(final_output_hash, previous_lock_hash),
+                updated_at=NOW()
+            WHERE id=%s AND project_id=%s
+            """,
+            (payload.reason, payload.researcher, lock["id"], project_id),
+        )
+        conn.execute(
+            """
+            UPDATE stage_versions
+            SET status='under_review'
+            WHERE id=%s AND project_id=%s
+            """,
+            (version_id, project_id),
+        )
+        write_audit(
+            conn,
+            project_id,
+            "stage1_interview_locks",
+            lock["id"],
+            "unlocked",
+            payload.researcher,
+            {
+                "reason": payload.reason,
+                "previous_lock_hash": lock["final_output_hash"],
+            },
+        )
+        return {
+            "status": "unlocked",
+            "stage_version_id": str(version_id),
+            "interview_id": str(interview_id),
+        }
 # -------------------------
 
 def get_ai_fernet():
