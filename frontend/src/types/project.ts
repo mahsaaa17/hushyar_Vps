@@ -35,6 +35,7 @@ export type StageVersion = {
   approved_at: string | null
   created_at: string
   notes: string | null
+  execution_mode?: 'manual' | 'ai' | null
 }
 
 export type InterviewAnalysisConcept = {
@@ -178,6 +179,64 @@ export type AnalysisJobResponse = {
     failed: number
     percent: number
   }
+
+}
+
+export type Stage1ReviewBundle = {
+  id: string
+  bundle_index: number
+  prompt_version: string
+  concept_numbers: number[]
+  concept_count: number
+  estimated_tokens: number
+  oversized: boolean
+  complete_prompt: string
+  complete_prompt_sha256: string
+  created_at: string
+}
+
+export type Stage1ReviewBundles = {
+  prompt_version: string
+  interview_id: string
+  stage_version_id: string
+  bundles: Stage1ReviewBundle[]
+}
+
+export type Stage1ManualPreview = {
+  paste_id: string
+  duplicate: boolean
+  raw_text: string
+  normalized_text: string
+  repair_log: Array<Record<string, unknown>>
+  parsed_payload: Record<string, unknown>
+  validation_report: Record<string, unknown>
+  status: string
+  created_at: string
+}
+
+export type Stage1ReviewResult = {
+  id: string
+  concept_id: string
+  bundle_id: string | null
+  concept_number: number | null
+  original_concept_text: string
+  original_paradigm_category: string | null
+  proposed_concept_text: string | null
+  proposed_paradigm_category: string | null
+  proposal_reason: string
+  model_status: 'unchanged' | 'suggested' | 'unsure' | 'not_reviewed' | 'needs_review'
+  is_unknown: boolean
+  researcher_decision: string
+  final_concept_text: string | null
+  final_paradigm_category: string | null
+  if_version: string | null
+  updated_at: string
+}
+
+export type Stage1ManualResults = {
+  results: Stage1ReviewResult[]
+  lock: Record<string, unknown> | null
+  can_finalize: boolean
 }
 
 export type AxialCategory = {

@@ -1,16 +1,15 @@
 import { useState } from 'react'
 import { CheckCircle2 } from 'lucide-react'
 import type { ConceptReview } from '../types/project'
+import {
+  PARADIGM_POSITIONS,
+  toParadigmPersian,
+  toParadigmStandard,
+} from '../constants/paradigm'
 
 const PAGE_SIZE = 20
 
-const CATEGORY_LABELS: Record<string, string> = {
-  causal_conditions: 'شرایط علی',
-  context: 'شرایط زمینه‌ای',
-  intervening_conditions: 'شرایط مداخله‌گر',
-  action_interaction: 'راهبردهای کنش و تعامل',
-  consequences: 'پیامدها',
-}
+const CATEGORY_LABELS = PARADIGM_POSITIONS
 
 type Props = {
   reviews: ConceptReview[]
@@ -24,18 +23,19 @@ type Props = {
 
 function currentCode(review: ConceptReview) {
   if (review.original_codes.length) {
-    return review.original_codes.map((code) => code.code_text).join('، ')
+    return review.original_codes
+      .map((code) => toParadigmPersian(code.code_text))
+      .join('، ')
   }
   return review.original_paradigm_categories
-    .map((item) => CATEGORY_LABELS[item.category] || item.category)
+    .map((item) => toParadigmPersian(item.category))
     .join('، ') || 'ثبت نشده'
 }
 
 function proposedCode(review: ConceptReview) {
   if (review.ai_paradigm_status === 'needs_revision') {
     return review.ai_paradigm_suggestion
-      ? CATEGORY_LABELS[review.ai_paradigm_suggestion] ||
-          review.ai_paradigm_suggestion
+      ? toParadigmPersian(review.ai_paradigm_suggestion)
       : 'نامشخص؛ نیازمند بررسی پژوهشگر'
   }
   if (review.ai_paradigm_status === 'researcher_review_required') {
@@ -89,7 +89,7 @@ export default function Stage1AuditReport({
 }: Props) {
   const [page, setPage] = useState(0)
   const [editingId, setEditingId] = useState('')
-  const [finalCode, setFinalCode] = useState('context')
+  const [finalCode, setFinalCode] = useState('')
   const [finalConcept, setFinalConcept] = useState('')
   const [busyReviewId, setBusyReviewId] = useState('')
 
@@ -116,7 +116,7 @@ export default function Stage1AuditReport({
   }
 
   const submitEdit = async (review: ConceptReview) => {
-    if (!review.review_id || !finalConcept.trim()) return
+    if (!review.review_id || !finalConcept.trim() || !finalCode) return
     setBusyReviewId(review.review_id)
     try {
       await decideReview(review.review_id, {
@@ -141,9 +141,15 @@ export default function Stage1AuditReport({
     )
     setFinalCode(
       review.ai_paradigm_status === 'needs_revision'
-        ? review.ai_paradigm_suggestion || 'context'
-        : review.original_paradigm_categories[0]?.category ||
-            'context',
+        ? (toParadigmStandard(review.ai_paradigm_suggestion) === 'UNKNOWN'
+            ? ''
+            : toParadigmStandard(review.ai_paradigm_suggestion))
+        : (() => {
+            const standard = toParadigmStandard(
+              review.original_paradigm_categories[0]?.category,
+            )
+            return standard === 'UNKNOWN' ? '' : standard
+          })(),
     )
     setEditingId(review.review_id || review.concept_id)
   }
@@ -277,6 +283,7 @@ export default function Stage1AuditReport({
                               onChange={(event) => setFinalCode(event.target.value)}
                               className="mt-2 w-full rounded-lg border border-slate-300 bg-white p-2.5 font-normal"
                             >
+                              <option value="" disabled>یکی از شش جایگاه را انتخاب کنید</option>
                               {Object.entries(CATEGORY_LABELS).map(([value, label]) => (
                                 <option key={value} value={value}>{label}</option>
                               ))}
@@ -295,7 +302,7 @@ export default function Stage1AuditReport({
                         </div>
                         <button
                           type="button"
-                          disabled={busy || !hasValidAssessmentAndEvidence || !finalConcept.trim()}
+                          disabled={busy || !finalConcept.trim() || !finalCode}
                           onClick={() => void submitEdit(review)}
                           className="mt-3 rounded-lg bg-brand-700 px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50"
                         >

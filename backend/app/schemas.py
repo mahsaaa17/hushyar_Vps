@@ -3,6 +3,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from .paradigm import to_standard
 
 
 AIStatus = Literal[
@@ -47,11 +48,8 @@ PARADIGM_CATEGORY_ALIASES = {
 def canonical_paradigm_category(value: str | None) -> str | None:
     if not value:
         return None
-    normalized = " ".join(value.strip().lower().split())
-    for category, aliases in PARADIGM_CATEGORY_ALIASES.items():
-        if normalized == category or normalized in aliases:
-            return category
-    return None
+    standard = to_standard(value)
+    return None if standard == "UNKNOWN" else standard
 
 
 def original_paradigm_category(categories) -> str | None:
@@ -96,7 +94,7 @@ class Stage1ParadigmAssessment(BaseModel):
         "needs_revision",
         "researcher_review_required",
     ]
-    proposed_category: ParadigmCategory | None = None
+    proposed_category: str | None = None
     reasoning: str
 
     @model_validator(mode="after")
@@ -104,10 +102,12 @@ class Stage1ParadigmAssessment(BaseModel):
         if not self.reasoning.strip():
             raise ValueError("Paradigm reasoning cannot be empty")
         if self.outcome == "needs_revision":
-            if self.proposed_category is None:
+            category = canonical_paradigm_category(self.proposed_category)
+            if category is None:
                 raise ValueError(
                     "A paradigm revision requires proposed_category"
                 )
+            self.proposed_category = category
         elif self.proposed_category is not None:
             raise ValueError(
                 "Only a paradigm revision may include proposed_category"

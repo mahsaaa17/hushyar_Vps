@@ -9,6 +9,79 @@ from app.schemas import validate_stage1_audit_batch, validate_stage1_batch
 from app.schemas import validate_stage2_batch
 from app.schemas import validate_phase4_batch
 from app.schemas import validate_phase5_batch
+from app.stage1_output import parse_output
+
+
+def test_stage1_manual_output_parses_explicit_code_review_fields():
+    parsed = parse_output(
+        "\n".join([
+            "## 1",
+            "registered_code: CAUSAL",
+            "code: SAME",
+            "code_status: APPROVED",
+            "concept: SAME",
+            "why: «عامل زمینه‌ساز در مصاحبه» نشان می‌دهد کد ثبت‌شده متناسب است.",
+            "## SAME",
+            "## END",
+        ]),
+        [1],
+        require_code_status=True,
+    )
+
+    block = parsed["blocks"][0]
+    assert block["registered_code"] == "CAUSAL"
+    assert block["code"] == "SAME"
+    assert block["code_status"] == "APPROVED"
+    assert block["reason"].startswith("«عامل زمینه‌ساز در مصاحبه»")
+    assert parsed["invalid_values"] == []
+
+
+def test_stage1_manual_output_requires_registered_code_and_code_status_for_v2():
+    parsed = parse_output(
+        "\n".join([
+            "## 1",
+            "code: CONTEXT",
+            "concept: SAME",
+            "why: «در این شرایط» بستر شکل‌گیری پدیده است.",
+            "## END",
+        ]),
+        [1],
+        require_code_status=True,
+    )
+
+    assert parsed["invalid_values"][0]["number"] == 1
+    assert "وضعیت کد" in parsed["invalid_values"][0]["reason"]
+
+
+def test_stage1_manual_output_parses_a_revised_code_and_evidence_reason():
+    parsed = parse_output(
+        "\n".join([
+            "## 7",
+            "registered_code: CAUSAL",
+            "code: CONTEXT",
+            "code_status: NEEDS_REVISION",
+            "concept: SAME",
+            "why: «در چنین شرایطی» نشان می‌دهد این مفهوم بستر وقوع پدیده است.",
+            "## END",
+        ]),
+        [7],
+        require_code_status=True,
+    )
+
+    block = parsed["blocks"][0]
+    assert block["registered_code"] == "CAUSAL"
+    assert block["code"] == "CONTEXT"
+    assert block["code_status"] == "NEEDS_REVISION"
+    assert parsed["invalid_values"] == []
+
+
+def test_stage1_result_decision_does_not_require_a_duplicate_result_id():
+    decision = main.Stage1ResultDecision(
+        decision="kept_original",
+        if_version=uuid4(),
+    )
+
+    assert decision.decision == "kept_original"
 
 
 def concept_id_assessment(concept_id, passage_id=None):

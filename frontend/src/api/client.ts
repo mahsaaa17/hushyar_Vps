@@ -13,6 +13,9 @@ import type {
   MergeProposal,
   TheoreticalProposal,
   TheoreticalModel,
+  Stage1ReviewBundles,
+  Stage1ManualPreview,
+  Stage1ManualResults,
 } from '../types/project'
 
 const configuredBaseUrl = import.meta.env.VITE_API_BASE_URL as
@@ -128,6 +131,61 @@ export const stage1Api = {
     request<Record<string, unknown>>(
       `/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}/approve`,
       { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  createReviewBundles: (projectId: string, versionId: string) =>
+    request<Stage1ReviewBundles>(
+      `/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}/stage1-review-bundles`,
+      { method: 'POST' },
+    ),
+  saveManualPaste: (
+    projectId: string,
+    versionId: string,
+    payload: Record<string, unknown>,
+  ) =>
+    request<Stage1ManualPreview>(
+      `/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}/stage1-pastes`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  confirmManualPaste: (
+    projectId: string,
+    versionId: string,
+    pasteId: string,
+    replacementConfirmed = false,
+  ) =>
+    request<Record<string, unknown>>(
+      `/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}/stage1-pastes/${encodeURIComponent(pasteId)}/confirm`,
+      { method: 'POST', body: JSON.stringify({
+        replacement_confirmed: replacementConfirmed,
+        actor: 'researcher',
+      }) },
+    ),
+  manualResults: (projectId: string, versionId: string) =>
+    request<Stage1ManualResults>(
+      `/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}/stage1-review-results`,
+    ),
+  decideManualResult: (
+    projectId: string,
+    resultId: string,
+    payload: Record<string, unknown>,
+  ) =>
+    request<Record<string, unknown>>(
+      `/projects/${encodeURIComponent(projectId)}/stage1-review-results/${encodeURIComponent(resultId)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+    ),
+  lockInterview: (projectId: string, versionId: string, researcher = 'researcher') =>
+    request<Record<string, unknown>>(
+      `/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}/stage1-lock`,
+      { method: 'POST', body: JSON.stringify({ researcher }) },
+    ),
+  unlockInterview: (
+    projectId: string,
+    versionId: string,
+    reason: string,
+    researcher = 'researcher',
+  ) =>
+    request<Record<string, unknown>>(
+      `/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}/stage1-unlock`,
+      { method: 'POST', body: JSON.stringify({ reason, researcher }) },
     ),
 }
 
